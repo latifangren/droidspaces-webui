@@ -142,6 +142,29 @@ jobs:
           cat checksums.txt
           cd ..
 
+      - name: Update update.json for Module Manager Updates
+        if: steps.config.outputs.prerelease != 'true'
+        run: |
+          TAG="${{ steps.config.outputs.tag }}"
+          MODULE_ZIP="droidspaces-unified-${TAG}.zip"
+          VCODE=$(grep '^versionCode=' deploy/magisk/module.prop | cut -d= -f2)
+          [ -z "$VCODE" ] && VCODE=7200
+
+          cat << EOF > update.json
+          {
+            "version": "${TAG}",
+            "versionCode": ${VCODE},
+            "zipUrl": "https://github.com/${{ github.repository }}/releases/download/${TAG}/${MODULE_ZIP}",
+            "changelog": "https://raw.githubusercontent.com/${{ github.repository }}/main/CHANGELOG.md"
+          }
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add update.json
+          git commit -m "chore(release): update update.json for ${TAG} [skip ci]" || true
+          git push origin HEAD:main || true
+
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -156,3 +179,4 @@ jobs:
             bin/dsweb_linux_amd64
             bin/dsweb_windows_amd64.exe
             dist/checksums.txt
+            update.json

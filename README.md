@@ -95,17 +95,17 @@ To ensure the repository is 100% self-contained and reproducible without complex
 
 | Binary | Source Repository & Commit | License | Description |
 |---|---|---|---|
-| **`droidspaces`** | [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) (`v7.1.0` / [`4344dc5`](https://github.com/ravindu644/Droidspaces-OSS/commit/4344dc5fc4ab981f1cf2df54c93bf32a6ebbdc85)) | GPL-3.0-or-later | Official Musl C container runtime for ARM64 (`aarch64`). Official v7.1.0 release commit `4344dc5`. Features machine-readable `--json` probe, host swap controls (`--allow-swap`), runit init support, modern systemd 259+ seccomp mount API shim, devpts security hardening, Anland Wayland display, and modernized `--x11`. |
+| **`droidspaces`** | [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) (`v7.2.0` / [`cdadb9e`](https://github.com/ravindu644/Droidspaces-OSS/commit/cdadb9eb5d0f86aacffff60776333e6f6b73a30a)) | GPL-3.0-or-later | Official Musl C container runtime for ARM64 (`aarch64`). Official v7.2.0 release commit `cdadb9e`. Features security-hardened monitor socket isolation, clean `--json` output, uncorrupted command arguments in `run`, veth CPU steering, runit stop support, and eliminated network boot delays. |
 | **`busybox`** | Droidspaces Artifacts (`v7.0.0` Musl) | GPL-2.0 | Multi-call POSIX binary for rootfs decompression, archive handling, and chroot execution. |
 | **`dsweb_arm64`** | Built from this repository (`cmd/dsweb`) | Open Source | Go daemon with embedded Svelte 5 frontend, persistent multi-terminal PTY hub, and REST API. |
 
 ### C Musl Binary Details:
-- **Binary Version**: `Droidspaces v7.1.0`
-- **Upstream Release Commit**: `4344dc5fc4ab981f1cf2df54c93bf32a6ebbdc85` (tree tag: `v7.1.0`)
+- **Binary Version**: `Droidspaces v7.2.0`
+- **Upstream Release Commit**: `cdadb9eb5d0f86aacffff60776333e6f6b73a30a` (tree tag: `v7.2.0`)
 - **Author & Maintainer**: [ravindu644](https://github.com/ravindu644) ([Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS))
 - **Toolchain**: Static Musl C compiler targeting Linux AArch64 (`arm64-v8a`)
-- **Build Timestamp**: `Oct 27 2026`
-- **Verification**: `su -c '/data/adb/modules/droidspaces/bin/droidspaces -v'` returns `Droidspaces v7.1.0`.
+- **Build Timestamp**: `Nov 7 2026`
+- **Verification**: `su -c '/data/adb/modules/droidspaces/bin/droidspaces -v'` returns `Droidspaces v7.2.0`.
 
 ---
 
@@ -123,16 +123,16 @@ Key highlights of the `v6.6` $\rightarrow$ `v7.0` upgrade:
 ## Installation & Deployment
 
 ### Method 1: Flashing Unified Magisk / KernelSU Module (Recommended)
-1. Build the module or download the pre-packaged zip from `dist/droidspaces-unified-v7.1.0.zip`.
+1. Build the module or download the pre-packaged zip from `dist/droidspaces-unified-v7.2.0.zip`.
 2. Open **KernelSU**, **Magisk**, or **APatch** Manager on your phone.
-3. Select **Modules** -> **Install from storage** -> choose `droidspaces-unified-v7.1.0.zip`.
+3. Select **Modules** -> **Install from storage** -> choose `droidspaces-unified-v7.2.0.zip`.
 4. Reboot the phone. The daemon starts automatically in the background on port `84`.
 
 ### Method 2: Fast Live Deployment via ADB (No Reboot)
 If you are actively developing:
 ```bash
 # Push and install the module live
-adb push dist/droidspaces-unified-v7.1.0.zip /data/local/tmp/droidspaces.zip
+adb push dist/droidspaces-unified-v7.2.0.zip /data/local/tmp/droidspaces.zip
 adb shell "su -c '/data/adb/ksu/bin/ksud module install /data/local/tmp/droidspaces.zip'"
 
 # Sync live files and restart the daemon
@@ -164,7 +164,7 @@ The build script will:
 1. Build the Svelte 5 frontend with Bun (`web/dist/`).
 2. Cross-compile the Android ARM64 Go binary (`bin/dsweb_arm64`) with embedded frontend assets.
 3. Compile the host development binary (`bin/dsweb` / `bin/dsweb.exe`).
-4. Package the unified flashable ZIP module into `dist/droidspaces-unified-v7.1.0.zip`.
+4. Package the unified flashable ZIP module into `dist/droidspaces-unified-v7.2.0.zip`.
 
 ---
 
