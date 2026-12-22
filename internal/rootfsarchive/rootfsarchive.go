@@ -124,8 +124,9 @@ func Extract(archivePath, destDir, kind string) error {
 	if err != nil {
 		return err
 	}
-	if filepath.Clean(destDir) == string(filepath.Separator) {
-		return fmt.Errorf("refusing to extract a rootfs into /")
+	destDir, err = cleanDestDir(destDir)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return err
@@ -135,6 +136,10 @@ func Extract(archivePath, destDir, kind string) error {
 	if bb == "" || jail == "" {
 		return fmt.Errorf("%w: busybox=%q rootfs_jail.sh=%q; refusing to unpack unjailed",
 			ErrJailUnavailable, bb, jail)
+	}
+	archivePath, err = cleanArchivePath(archivePath)
+	if err != nil {
+		return err
 	}
 	if err := validate(archivePath, bb); err != nil {
 		return err
@@ -157,6 +162,41 @@ func Extract(archivePath, destDir, kind string) error {
 			err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// cleanArchivePath resolves archivePath to an absolute, cleaned path and
+// requires an existing regular file: the extractor only ever opens an
+// archive the operator already placed on disk, never a device, pipe, or
+// directory a crafted name could point at.
+func cleanArchivePath(archivePath string) (string, error) {
+	abs, err := filepath.Abs(archivePath)
+	if err != nil {
+		return "", fmt.Errorf("invalid archive path %q: %w", archivePath, err)
+	}
+	abs = filepath.Clean(abs)
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("archive not found at %s", abs)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("archive %s is not a regular file", abs)
+	}
+	return abs, nil
+}
+
+// cleanDestDir resolves destDir to an absolute, cleaned path and refuses
+// the filesystem root: the jail chroots into this tree, so it must be a
+// container rootfs directory, never / itself.
+func cleanDestDir(destDir string) (string, error) {
+	abs, err := filepath.Abs(destDir)
+	if err != nil {
+		return "", fmt.Errorf("invalid destination %q: %w", destDir, err)
+	}
+	abs = filepath.Clean(abs)
+	if abs == string(filepath.Separator) {
+		return "", fmt.Errorf("refusing to extract a rootfs into /")
+	}
+	return abs, nil
 }
 
 // validate confirms the archive actually contains a Linux rootfs, without
@@ -185,6 +225,10 @@ func validate(archivePath, bb string) error {
 // is handed to the jail's own BusyBox ash, so no program from the archive
 // runs and every path it touches resolves inside the tree.
 func ApplyPostExtractFixes(destDir string) error {
+	destDir, err := cleanDestDir(destDir)
+	if err != nil {
+		return err
+	}
 	bb := BusyBoxPath()
 	jail := ScriptPath("rootfs_jail.sh")
 	script := ScriptPath("post_extract_fixes.sh")

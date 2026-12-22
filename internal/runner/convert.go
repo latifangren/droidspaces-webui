@@ -97,11 +97,38 @@ func portSpan(side string) int {
 	return hiN - loN + 1
 }
 
+// rootfsPathRegex is the character set a container rootfs path may use.
+// Conversion hands the path to convert_rootfs.sh as one exec argument (no
+// shell), and this allowlist keeps shell metacharacters and control
+// characters from a hand-edited container.config out of that command.
+var rootfsPathRegex = regexp.MustCompile(`^[A-Za-z0-9/._+@% -]+$`)
+
+// validateRootfsPath resolves rootfs to an absolute, cleaned path and
+// rejects anything outside the allowlist or the filesystem root itself.
+func validateRootfsPath(rootfs string) (string, error) {
+	if !rootfsPathRegex.MatchString(rootfs) {
+		return "", fmt.Errorf("invalid rootfs path %q", rootfs)
+	}
+	abs, err := filepath.Abs(rootfs)
+	if err != nil {
+		return "", fmt.Errorf("invalid rootfs path %q: %w", rootfs, err)
+	}
+	abs = filepath.Clean(abs)
+	if abs == string(filepath.Separator) {
+		return "", fmt.Errorf("refusing to convert / as a rootfs")
+	}
+	return abs, nil
+}
+
 // shiftRootfs moves every owner in rootfs into (up) or out of (down) the
 // unprivileged id range, via the bundled upstream convert_rootfs.sh. The
 // script never touches container.config; ordering that write against the
 // shift is the caller's job, and it is the safety of the conversion.
 func shiftRootfs(rootfs string, up bool) (string, error) {
+	rootfs, err := validateRootfsPath(rootfs)
+	if err != nil {
+		return "", err
+	}
 	script := rootfsarchive.ScriptPath("convert_rootfs.sh")
 	if script == "" {
 		return "", fmt.Errorf("convert_rootfs.sh not found; reinstall the module bundle")
@@ -124,6 +151,10 @@ func shiftRootfs(rootfs string, up bool) (string, error) {
 }
 
 func checkConvertible(rootfs string) error {
+	rootfs, err := validateRootfsPath(rootfs)
+	if err != nil {
+		return err
+	}
 	script := rootfsarchive.ScriptPath("convert_rootfs.sh")
 	if script == "" {
 		return fmt.Errorf("convert_rootfs.sh not found; reinstall the module bundle")

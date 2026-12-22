@@ -189,3 +189,13 @@ func TestExtractJailLegitimateArchive(t *testing.T) {
 		t.Errorf("post-extract fixes did not write etc/machine-id: %v", err)
 	}
 }
+
+func TestExtractRejectsNonRegularArchive(t *testing.T) {
+	dir := t.TempDir()
+	if err := Extract(dir, filepath.Join(dir, "dest"), "tar.gz"); err == nil {
+		t.Error("Extract accepted a directory as the archive")
+	}
+	if err := Extract(filepath.Join(dir, "missing.tar.gz"), filepath.Join(dir, "dest"), "tar.gz"); err == nil {
+		t.Error("Extract accepted a missing archive")
+	}
+}

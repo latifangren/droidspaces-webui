@@ -228,8 +228,12 @@ func (c *Client) Restore(req model.RestoreRequest) error {
 		return fmt.Errorf("invalid archive format: must be .tar.gz or .tar")
 	}
 
-	bDir := GetBackupsDir()
+	bDir := filepath.Clean(GetBackupsDir())
 	backupPath := filepath.Join(bDir, cleanFilename)
+	if backupPath != filepath.Clean(backupPath) ||
+		!strings.HasPrefix(backupPath, bDir+string(filepath.Separator)) {
+		return fmt.Errorf("invalid backup filename: %s", req.Filename)
+	}
 	if _, err := os.Stat(backupPath); err != nil {
 		return fmt.Errorf("backup archive not found at %s", backupPath)
 	}

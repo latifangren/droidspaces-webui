@@ -61,3 +61,18 @@ func installFakeJail(t *testing.T) {
 	t.Setenv("DSWEB_SCRIPT_DIR", dir)
 	t.Setenv("DSWEB_BUSYBOX", bb)
 }
+
+func TestValidateRootfsPath(t *testing.T) {
+	for _, bad := range []string{"", "/", "/data/rootfs; rm -rf /", "/data/$(id)", "/data/rootfs\n/etc", "rootfs`id`"} {
+		if _, err := validateRootfsPath(bad); err == nil {
+			t.Errorf("validateRootfsPath(%q) accepted", bad)
+		}
+	}
+	got, err := validateRootfsPath("/data/local/Droidspaces/Containers/box/rootfs")
+	if err != nil || got != "/data/local/Droidspaces/Containers/box/rootfs" {
+		t.Errorf("validateRootfsPath(valid) = %q, %v", got, err)
+	}
+	if _, err := shiftRootfs("/data/rootfs;id", true); err == nil {
+		t.Error("shiftRootfs accepted a metacharacter path")
+	}
+}
