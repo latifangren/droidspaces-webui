@@ -23,7 +23,7 @@ if [ -f "$MODPATH/bin/busybox" ]; then
 fi
 
 # Install helper scripts into /data/local/Droidspaces/bin/
-for script in post_extract_fixes.sh sparsemgr.sh export_container.sh; do
+for script in post_extract_fixes.sh sparsemgr.sh export_container.sh rootfs_jail.sh validate_rootfs.sh convert_rootfs.sh; do
     if [ -f "$MODPATH/$script" ]; then
         cp -f "$MODPATH/$script" "$DROIDSPACES_DIR/bin/$script"
         chmod 755 "$DROIDSPACES_DIR/bin/$script"
@@ -43,6 +43,11 @@ set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
 [ -f "$MODPATH/post_extract_fixes.sh" ] && set_perm "$MODPATH/post_extract_fixes.sh" 0 0 0755
 [ -f "$MODPATH/sparsemgr.sh" ] && set_perm "$MODPATH/sparsemgr.sh" 0 0 0755
 [ -f "$MODPATH/export_container.sh" ] && set_perm "$MODPATH/export_container.sh" 0 0 0755
+[ -f "$MODPATH/rootfs_jail.sh" ] && set_perm "$MODPATH/rootfs_jail.sh" 0 0 0755
+[ -f "$MODPATH/validate_rootfs.sh" ] && set_perm "$MODPATH/validate_rootfs.sh" 0 0 0755
+[ -f "$MODPATH/convert_rootfs.sh" ] && set_perm "$MODPATH/convert_rootfs.sh" 0 0 0755
+[ -f "$MODPATH/droidspaces_autoboot.sh" ] && set_perm "$MODPATH/droidspaces_autoboot.sh" 0 0 0755
+[ -f "$MODPATH/bin/chkrunit.sh" ] && set_perm "$MODPATH/bin/chkrunit.sh" 0 0 0755
 
 ui_print "- Core C Engine installed."
 ui_print "- Svelte 5 WebUI Dashboard installed."

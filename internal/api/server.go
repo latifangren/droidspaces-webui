@@ -118,6 +118,7 @@ func (s *Server) routes() {
 
 	// Containers Lifecycle & Inspection
 	s.mux.HandleFunc("/api/containers/restore", s.handleContainerRestore)
+	s.mux.HandleFunc("/api/containers/stop-all", s.handleStopAll)
 	s.mux.HandleFunc("/api/containers", s.handleContainers)
 	s.mux.HandleFunc("/api/containers/", s.handleContainerAction)
 

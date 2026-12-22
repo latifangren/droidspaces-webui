@@ -14,6 +14,7 @@ import (
 
 	"github.com/latifangren/droidspaces-webui/internal/config"
 	"github.com/latifangren/droidspaces-webui/internal/model"
+	"github.com/latifangren/droidspaces-webui/internal/rootfsarchive"
 )
 
 var (
@@ -239,37 +240,10 @@ func (c *Client) Restore(req model.RestoreRequest) error {
 	}
 	targetDir := filepath.Join(dirs[0], req.TargetName)
 
-	tarFlag := "-xzf"
-	if strings.HasSuffix(cleanFilename, ".tar") {
-		tarFlag = "-xf"
-	}
-
+	// Jailed extraction only (upstream v7.6.0): a backup archive is still
+	// an archive, and restore unpacks it as root.
 	extractTar := func(destDir string) error {
-		extractCmd := exec.Command("tar", tarFlag, backupPath, "-C", destDir)
-		out, err := extractCmd.CombinedOutput()
-		if err == nil {
-			return nil
-		}
-		bbCandidates := []string{
-			"/data/local/Droidspaces/bin/busybox",
-			"/data/adb/ksu/bin/busybox",
-			"/data/adb/magisk/busybox",
-			"busybox",
-		}
-		for _, bb := range bbCandidates {
-			if _, errStat := os.Stat(bb); errStat == nil {
-				bbCmd := exec.Command(bb, "tar", tarFlag, backupPath, "-C", destDir)
-				if _, bbErr := bbCmd.CombinedOutput(); bbErr == nil {
-					return nil
-				}
-			} else if p, errLook := exec.LookPath(bb); errLook == nil {
-				bbCmd := exec.Command(p, "tar", tarFlag, backupPath, "-C", destDir)
-				if _, bbErr := bbCmd.CombinedOutput(); bbErr == nil {
-					return nil
-				}
-			}
-		}
-		return fmt.Errorf("restore extraction failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
+		return rootfsarchive.Extract(backupPath, destDir, rootfsarchive.KindFromName(cleanFilename))
 	}
 
 	if req.Overwrite {

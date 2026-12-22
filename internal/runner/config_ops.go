@@ -145,6 +145,8 @@ func (c *Client) GetContainerConfigDetails(name string) (*model.ContainerConfigD
 	details.CPUs = rawCPUs
 	details.PIDsLimit = cfg["pids_limit"]
 	details.Privileged = cfg["privileged"]
+	details.Unprivileged = isTruthy(cfg["unprivileged"])
+	details.CpusetCPUs = cfg["cpuset_cpus"]
 
 	// Custom Binds
 	rawBinds := cfg["bind_mounts"]
@@ -191,6 +193,12 @@ func (c *Client) GetContainerConfigDetails(name string) (*model.ContainerConfigD
 
 // UpdateContainerConfig writes updated configuration options to container.config.
 func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigRequest) error {
+	if err := ValidateCpusetCPUs(req.CpusetCPUs); err != nil {
+		return err
+	}
+	if err := ValidatePortForwards(req.Port); err != nil {
+		return err
+	}
 	if !safeContainerNameRegex.MatchString(name) {
 		return fmt.Errorf("invalid container name: %s", name)
 	}
@@ -259,6 +267,10 @@ func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigReques
 	updates["cpus"] = req.CPUs
 	updates["pids_limit"] = req.PIDsLimit
 	updates["privileged"] = req.Privileged
+	// unprivileged is deliberately not written here: it describes the
+	// rootfs owners, so only the convert flow may change it. Writing the
+	// key alone would leave a container the backend refuses to start.
+	updates["cpuset_cpus"] = req.CpusetCPUs
 
 	// Custom Binds
 	var cleanedBinds []string

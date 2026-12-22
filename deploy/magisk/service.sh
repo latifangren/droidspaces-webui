@@ -120,72 +120,9 @@ else
     log "Daemon mode disabled, skipping"
 fi
 
-# Auto-boot containers (priority-ordered)
-#
-# Containers boot from the smallest run_at_boot_priority to the largest; missing
-# or invalid priorities sort last (best-effort), then alphabetically. A gateway
-# client boots whether or not its gateway is up: the gateway wires every client
-# it finds when it comes up itself. A single failure never blocks the rest.
-log "Scanning for containers with run_at_boot=1..."
-success=0
-failed=0
-
-TAB=$(${BUSYBOX_BINARY} printf '\t')
-BOOT_TABLE="${DROIDSPACE_DIR}/.autoboot_table"
-SORTED_FILE="${DROIDSPACE_DIR}/.autoboot_sorted"
-: > "${BOOT_TABLE}"
-
-# Read a single key=value from a config file
-get_cfg_val() {
-    ${BUSYBOX_BINARY} grep "^$1=" "$2" 2>/dev/null | \
-        ${BUSYBOX_BINARY} head -1 | ${BUSYBOX_BINARY} sed 's/^[^=]*=//' | \
-        ${BUSYBOX_BINARY} tr -d '\r\n'
-}
-
-# Start one container; returns 0 if it ends up with a live PID
-boot_container() {
-    "${DROIDSPACE_BINARY}" --config "$1" start 2>&1 | \
-        ${BUSYBOX_BINARY} sed "s/$(${BUSYBOX_BINARY} printf '\033')\[[0-9;]*[mK]//g"
-    bpid=$("${DROIDSPACE_BINARY}" --config "$1" pid 2>/dev/null)
-    [ "${bpid}" != "NONE" ] && [ -n "${bpid}" ]
-}
-
-# Build the boot table: PRIORITY \t NAME \t CFG
-for cfg in $(${BUSYBOX_BINARY} find "${CONTAINERS_DIR}" -name "container.config" 2>/dev/null); do
-    [ -f "${cfg}" ] || continue
-    [ "$(get_cfg_val run_at_boot "${cfg}")" = "1" ] || continue
-
-    name=$(get_cfg_val name "${cfg}")
-    [ -n "${name}" ] || name=$(${BUSYBOX_BINARY} basename "$(${BUSYBOX_BINARY} dirname "${cfg}")")
-
-    prio=$(get_cfg_val run_at_boot_priority "${cfg}")
-    case "${prio}" in
-        ''|*[!0-9]*) prio=99999999 ;;
-    esac
-
-    ${BUSYBOX_BINARY} printf '%s\t%s\t%s\n' "${prio}" "${name}" "${cfg}" >> "${BOOT_TABLE}"
-done
-
-# Smallest priority first, then name. Gaps/holes and large sentinels sort cleanly.
-${BUSYBOX_BINARY} sort -t"${TAB}" -k1,1n -k2,2 "${BOOT_TABLE}" > "${SORTED_FILE}"
-
-# Reading from a file (not a pipe) keeps the loop in this shell so the counters
-# survive each iteration.
-while IFS="${TAB}" read -r prio name cfg; do
-    [ -n "${cfg}" ] || continue
-
-    log "Starting container: ${name}"
-    if boot_container "${cfg}"; then
-        PID=$("${DROIDSPACE_BINARY}" --config "${cfg}" pid 2>/dev/null)
-        log "SUCCESS: ${name} (PID: ${PID})"
-        success=$((success + 1))
-    else
-        log "FAILED: ${name}"
-        failed=$((failed + 1))
-    fi
-done < "${SORTED_FILE}"
-
-${BUSYBOX_BINARY} rm -f "${BOOT_TABLE}" "${SORTED_FILE}" 2>/dev/null
+# Auto-boot containers: the same script the native init path runs, sourced so
+# its success and failed counters land in the summary below.
+. "${MODDIR}/droidspaces_autoboot.sh"
 
 stop_dmesg_logger
 log "Boot Summary: Daemon: ${DAEMON_STATUS} | ${success} started | ${failed} failed"

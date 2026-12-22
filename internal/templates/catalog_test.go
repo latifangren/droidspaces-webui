@@ -260,13 +260,15 @@ func TestExtractArchiveImg(t *testing.T) {
 }
 
 func TestApplyPostExtractFixes(t *testing.T) {
+	// Without the jail bundle the fixes are skipped, and nothing is
+	// written into the tree from the host side (a planted symlink at
+	// etc/resolv.conf must not aim a host write outside the rootfs).
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	applyPostExtractFixes(tmpDir)
-
-	// Check that /etc/resolv.conf was created if it didn't exist
-	resolv := filepath.Join(tmpDir, "etc", "resolv.conf")
-	if data, err := os.ReadFile(resolv); err != nil || !strings.Contains(string(data), "nameserver") {
-		t.Errorf("resolv.conf was not created properly: %v", err)
+	if _, err := os.Stat(filepath.Join(tmpDir, "etc", "resolv.conf")); !os.IsNotExist(err) {
+		t.Errorf("host-side fallback wrote into the rootfs: stat err=%v", err)
 	}
 }
 
@@ -335,6 +337,8 @@ func TestStartDownloadBusy(t *testing.T) {
 }
 
 func TestApplyPostExtractFixesWithExistingGroup(t *testing.T) {
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	etcDir := filepath.Join(tmpDir, "etc")
 	_ = os.MkdirAll(etcDir, 0755)
@@ -344,10 +348,9 @@ func TestApplyPostExtractFixesWithExistingGroup(t *testing.T) {
 	applyPostExtractFixes(tmpDir)
 
 	data, err := os.ReadFile(grpFile)
-	if err != nil || !strings.Contains(string(data), ":3003:") {
-		t.Errorf("expected group file to contain AID_INET: %v, %s", err, string(data))
+	if err != nil || strings.Contains(string(data), ":3003:") {
+		t.Errorf("group file must stay untouched without the jail: %v, %s", err, string(data))
 	}
-	applyPostExtractFixes(tmpDir)
 }
 
 func TestExtractArchiveFailures(t *testing.T) {
@@ -448,6 +451,12 @@ func TestStartDownloadHttpFailure(t *testing.T) {
 }
 
 func TestExtractArchiveSuccess(t *testing.T) {
+	// Extraction is jailed-only since the v7.6.0 upgrade: without the
+	// bundled BusyBox and rootfs_jail.sh it fails closed instead of
+	// unpacking unjailed. The contained-extraction attack test lives in
+	// internal/rootfsarchive.
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	sourceDir := filepath.Join(tmpDir, "src")
 	_ = os.MkdirAll(sourceDir, 0755)
@@ -457,8 +466,11 @@ func TestExtractArchiveSuccess(t *testing.T) {
 	cmd := exec.Command("tar", "-czf", tarFile, "-C", sourceDir, ".")
 	if err := cmd.Run(); err == nil {
 		targetDir := filepath.Join(tmpDir, "dest")
-		if err := extractArchive(tarFile, targetDir, "tar.gz"); err != nil {
-			t.Errorf("extractArchive failed: %v", err)
+		if err := extractArchive(tarFile, targetDir, "tar.gz"); err == nil {
+			t.Errorf("extractArchive without the jail must fail closed")
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, "file.txt")); !os.IsNotExist(err) {
+			t.Errorf("archive was unpacked unjailed: stat err=%v", err)
 		}
 	}
 }

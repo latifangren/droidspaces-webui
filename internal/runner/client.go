@@ -335,6 +335,12 @@ func (c *Client) pruneStalePID(name string) {
 }
 
 func (c *Client) Start(req model.StartRequest) error {
+	if err := ValidateCpusetCPUs(req.CpusetCPUs); err != nil {
+		return err
+	}
+	if err := ValidatePortForwards(req.Port); err != nil {
+		return err
+	}
 	c.cleanupRogueConfigs()
 	c.pruneStalePID(req.Name)
 	defer c.cleanupRogueConfigs()
@@ -350,6 +356,39 @@ func (c *Client) Start(req model.StartRequest) error {
 		if strings.Contains(strings.ToLower(req.RootFS), "arch") {
 			req.CustomInit = "/bin/bash"
 		}
+	}
+
+	// Unprivileged is a property of the rootfs, not a plain switch: a new
+	// container's rootfs is shifted into the id range before its first
+	// start, and an existing privileged container must go through the
+	// convert flow instead of being silently shifted here.
+	if req.Unprivileged {
+		switch {
+		case cfg != nil && isTruthy(cfg["unprivileged"]):
+			// Already unprivileged; the flag below just re-asserts it.
+		case cfg != nil:
+			return fmt.Errorf("container %s already exists as privileged; use Convert to unprivileged instead", req.Name)
+		default:
+			rootfs := req.RootFS
+			if rootfs == "" {
+				rootfs = req.RootFSImg
+			}
+			if rootfs == "" {
+				return fmt.Errorf("unprivileged container needs a rootfs to convert")
+			}
+			if _, err := shiftRootfs(rootfs, true); err != nil {
+				return err
+			}
+		}
+		// Settings an unprivileged container cannot have (upstream
+		// coerces these with a warning; be explicit instead).
+		if req.Net == "host" {
+			req.Net = "nat"
+		}
+		req.HWAccess = false
+		req.AndroidStorage = false
+		req.ForceCgroupV1 = false
+		req.Privileged = ""
 	}
 
 	args := []string{"start", "--name=" + req.Name}
@@ -463,6 +502,12 @@ func (c *Client) Start(req model.StartRequest) error {
 	}
 	if req.Privileged != "" {
 		args = append(args, "--privileged="+req.Privileged)
+	}
+	if req.Unprivileged {
+		args = append(args, "--unprivileged")
+	}
+	if req.CpusetCPUs != "" {
+		args = append(args, "--cpuset-cpus="+req.CpusetCPUs)
 	}
 	if req.AllowSandboxing {
 		args = append(args, "--allow-sandboxing")

@@ -30,7 +30,7 @@ if [ -f bin/busybox_arm64 ]; then
 fi
 
 VERSION=$(grep '^version=' deploy/magisk/module.prop | cut -d= -f2)
-[ -z "$VERSION" ] && VERSION="v7.2.0"
+[ -z "$VERSION" ] && VERSION="v7.6.0"
 ZIP_NAME="droidspaces-unified-${VERSION}.zip"
 
 cd dist/module
@@ -41,7 +41,6 @@ elif command -v python >/dev/null 2>&1; then
 elif command -v powershell >/dev/null 2>&1; then
   powershell -Command "Compress-Archive -Path * -DestinationPath ../${ZIP_NAME} -Force"
 fi
-cp "../${ZIP_NAME}" "../droidspaces-unified-v7.2.0.zip" 2>/dev/null || true
 cd "$DIR"
 echo "=================================================="
 echo "✔ Unified Build complete!"

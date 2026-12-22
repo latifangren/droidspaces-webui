@@ -535,6 +535,7 @@ func TestClientConfigAndNetworkDelegation(t *testing.T) {
 }
 
 func TestRestoreEndToEndAndSparseClone(t *testing.T) {
+	installFakeJail(t)
 	c := newTestClient()
 	tmpDir := t.TempDir()
 	t.Setenv("DROIDSPACES_CONTAINERS_DIR", filepath.Join(tmpDir, "Containers"))
@@ -664,8 +665,8 @@ func TestStartComprehensiveAndDiskSize(t *testing.T) {
 	}
 }
 
-
 func TestRestoreUncompressedAndAutoStart(t *testing.T) {
+	installFakeJail(t)
 	c := newTestClient()
 	tmpDir := t.TempDir()
 	t.Setenv("DROIDSPACES_CONTAINERS_DIR", filepath.Join(tmpDir, "Containers"))

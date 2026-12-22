@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/latifangren/droidspaces-webui/internal/model"
+	"github.com/latifangren/droidspaces-webui/internal/rootfsarchive"
 )
 
 var safeTemplateIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
@@ -412,7 +412,6 @@ func GetDownloadStatus() (string, string, string) {
 	return activeJob, jobProgress, jobError
 }
 
-
 func resolveDownloadURL(t *model.TemplateInfo, client *http.Client) string {
 	if !strings.Contains(t.URL, "images.linuxcontainers.org") {
 		return t.URL
@@ -460,46 +459,12 @@ func extractArchive(archivePath, targetDir, archiveType string) error {
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return err
 	}
-
 	if archiveType == "img" {
 		destImg := filepath.Join(targetDir, "rootfs.img")
 		return os.Rename(archivePath, destImg)
 	}
-
-	bbCandidates := []string{
-		"/data/local/Droidspaces/bin/busybox",
-		"/data/adb/ksu/bin/busybox",
-		"/data/adb/magisk/busybox",
-		"busybox",
-	}
-	var busyboxPath string
-	for _, b := range bbCandidates {
-		if _, err := os.Stat(b); err == nil {
-			busyboxPath = b
-			break
-		} else if p, err := exec.LookPath(b); err == nil {
-			busyboxPath = p
-			break
-		}
-	}
-
-	if busyboxPath != "" {
-		cmd := exec.Command(busyboxPath, "tar", "-xf", archivePath, "-C", targetDir)
-		if _, err := cmd.CombinedOutput(); err == nil {
-			return nil
-		}
-	}
-
-	var cmd *exec.Cmd
-	if archiveType == "tar.gz" {
-		cmd = exec.Command("tar", "-xzf", archivePath, "-C", targetDir)
-	} else {
-		cmd = exec.Command("tar", "-xJf", archivePath, "-C", targetDir)
-	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("tar extraction failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
-	}
-	return nil
+	// Jailed extraction only (upstream v7.6.0): no unjailed tar fallback.
+	return rootfsarchive.Extract(archivePath, targetDir, archiveType)
 }
 
 type progressWriter struct {
@@ -591,7 +556,6 @@ func StartDownload(templateID string) error {
 			Timeout: 30 * time.Minute,
 		}
 
-
 		downloadURL := resolveDownloadURL(t, client)
 		log.Printf("[templates] Starting download for %s from %s", t.ID, downloadURL)
 
@@ -621,30 +585,30 @@ func StartDownload(templateID string) error {
 		}
 
 		contentLength := resp.ContentLength
-			pw := &progressWriter{
-				total: contentLength,
-				onProgress: func(downloaded, total int64) {
-					downloadLock.Lock()
-					if total > 0 {
-						pct := float64(downloaded) / float64(total) * 100
-						jobProgress = fmt.Sprintf("%.1f MB / %.1f MB (%.0f%%)",
-							float64(downloaded)/(1024*1024),
-							float64(total)/(1024*1024),
-							pct)
-					} else {
-						jobProgress = fmt.Sprintf("%.1f MB downloaded", float64(downloaded)/(1024*1024))
-					}
-					downloadLock.Unlock()
-				},
-			}
+		pw := &progressWriter{
+			total: contentLength,
+			onProgress: func(downloaded, total int64) {
+				downloadLock.Lock()
+				if total > 0 {
+					pct := float64(downloaded) / float64(total) * 100
+					jobProgress = fmt.Sprintf("%.1f MB / %.1f MB (%.0f%%)",
+						float64(downloaded)/(1024*1024),
+						float64(total)/(1024*1024),
+						pct)
+				} else {
+					jobProgress = fmt.Sprintf("%.1f MB downloaded", float64(downloaded)/(1024*1024))
+				}
+				downloadLock.Unlock()
+			},
+		}
 
-			if _, err := io.Copy(out, io.TeeReader(resp.Body, pw)); err != nil {
-				out.Close()
-				_ = os.Remove(tmpArchive)
-				setJobError(fmt.Sprintf("streaming failed: %v", err))
-				return
-			}
+		if _, err := io.Copy(out, io.TeeReader(resp.Body, pw)); err != nil {
 			out.Close()
+			_ = os.Remove(tmpArchive)
+			setJobError(fmt.Sprintf("streaming failed: %v", err))
+			return
+		}
+		out.Close()
 
 		if t.SHA256 != "" {
 			downloadLock.Lock()
@@ -685,40 +649,14 @@ func StartDownload(templateID string) error {
 }
 
 func applyPostExtractFixes(targetDir string) {
-	scriptCandidates := []string{
-		"/data/local/Droidspaces/bin/post_extract_fixes.sh",
-		"/data/adb/modules/droidspaces/post_extract_fixes.sh",
-		"deploy/magisk/post_extract_fixes.sh",
-		"post_extract_fixes.sh",
+	// The fixes run jailed inside the rootfs, like upstream. There is no
+	// host-side fallback writing into the tree: a symlink the archive
+	// planted at etc/resolv.conf would otherwise aim that write at the host.
+	if err := rootfsarchive.ApplyPostExtractFixes(targetDir); err != nil {
+		log.Printf("[templates] post-extract fixes skipped for %s: %v", targetDir, err)
+		return
 	}
-
-	for _, s := range scriptCandidates {
-		if _, err := os.Stat(s); err == nil {
-			log.Printf("[templates] Running post_extract_fixes.sh on %s...", targetDir)
-			shPath := "/system/bin/sh"
-			if _, err := os.Stat(shPath); err != nil {
-				shPath = "sh"
-			}
-			cmd := exec.Command(shPath, s, targetDir)
-			if err := cmd.Run(); err == nil {
-				return
-			}
-			break
-		}
-	}
-
-	// Native fallback: configure AID_INET groups in /etc/group and DNS in /etc/resolv.conf
-	_ = os.MkdirAll(filepath.Join(targetDir, "etc"), 0755)
-	grpPath := filepath.Join(targetDir, "etc/group")
-	if data, err := os.ReadFile(grpPath); err == nil {
-		grpStr := string(data)
-		if !strings.Contains(grpStr, ":3003:") {
-			grpStr += "\naid_inet:x:3003:root\naid_net_raw:x:3004:root\naid_net_admin:x:3005:root\n"
-			_ = os.WriteFile(grpPath, []byte(grpStr), 0644)
-		}
-	}
-	resolvPath := filepath.Join(targetDir, "etc/resolv.conf")
-	_ = os.WriteFile(resolvPath, []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0644)
+	log.Printf("[templates] post-extract fixes applied to %s", targetDir)
 }
 
 var extraCAPaths []string

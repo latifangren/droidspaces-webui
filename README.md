@@ -68,6 +68,12 @@ Turn any modern Android phone (RAM $\ge$ 6 GB) into an energy-efficient, headles
 ### 10. Android Host Hardware Bridge (Companion Ecosystem)
 - **Host Integration via [android-bridge](https://github.com/ravindu644/android-bridge)**: Companion Magisk/KernelSU/APatch module by [ravindu644](https://github.com/ravindu644) that enables root inside a Droidspaces container to execute host Android commands directly like an interactive `adb shell` without USB cables or wireless ADB (e.g., `android-bridge reboot`, `dumpsys battery`, `pm list packages`, `am broadcast`).
 - **WebUI Blueprint Integration**: The *Blueprints* tab includes a pre-configured template that automatically wires the `/dev/android-bridge:/run/android-bridge:ro` read-only socket mount into the container configuration.
+### 11. Upstream v7.6.0 Catch-Up (Security + Unprivileged)
+- **Jailed RootFS Extraction**: Template downloads and backup restores unpack with tar jailed inside the destination tree (`rootfs_jail.sh`), validated first by `validate_rootfs.sh`. No unjailed fallback: if the bundle is missing, extraction fails closed.
+- **Unprivileged Containers**: Create containers in a user namespace (`--unprivileged`) or convert existing ones from Edit → Security & Boot. Conversion stops the container, shifts every rootfs owner, and writes the config key in upstream's safe order.
+- **CPU Pinning & IPv6 Forwards**: `--cpuset-cpus` pinning (e.g. `0-3,6`) in Create/Edit, and `tcp6`/`udp6` port forwards.
+- **Stop All**: One button stops every running container (`stop --all`).
+
 ---
 
 ## Documentation & Comprehensive Guides
@@ -95,17 +101,17 @@ To ensure the repository is 100% self-contained and reproducible without complex
 
 | Binary | Source Repository & Commit | License | Description |
 |---|---|---|---|
-| **`droidspaces`** | [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) (`v7.2.0` / [`cdadb9e`](https://github.com/ravindu644/Droidspaces-OSS/commit/cdadb9eb5d0f86aacffff60776333e6f6b73a30a)) | GPL-3.0-or-later | Official Musl C container runtime for ARM64 (`aarch64`). Official v7.2.0 release commit `cdadb9e`. Features security-hardened monitor socket isolation, clean `--json` output, uncorrupted command arguments in `run`, veth CPU steering, runit stop support, and eliminated network boot delays. |
-| **`busybox`** | Droidspaces Artifacts (`v7.0.0` Musl) | GPL-2.0 | Multi-call POSIX binary for rootfs decompression, archive handling, and chroot execution. |
+| **`droidspaces`** | [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) (`v7.6.0` / [`863eed3`](https://github.com/ravindu644/Droidspaces-OSS/commit/863eed3ccdefc265566d8d11c3dcd48bad86b9d0)) | GPL-3.0-or-later | Official Musl C container runtime for ARM64 (`aarch64`). Official v7.6.0 release commit `863eed3`. Security release: rootfs archives are unpacked in a jail and nothing from them runs. Adds unprivileged containers in a user namespace, IPv6 port forwarding (`tcp6`/`udp6`), CPU pinning (`--cpuset-cpus`), bind-mount owner mapping (`:owner`), and `stop --all`. |
+| **`busybox`** | [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) (`v7.6.0` release APK asset `busybox-aarch64`) | GPL-2.0 | Multi-call POSIX binary for jailed rootfs extraction, archive handling, and chroot execution. Includes the `idshift` applet unprivileged conversion needs. |
 | **`dsweb_arm64`** | Built from this repository (`cmd/dsweb`) | Open Source | Go daemon with embedded Svelte 5 frontend, persistent multi-terminal PTY hub, and REST API. |
 
 ### C Musl Binary Details:
-- **Binary Version**: `Droidspaces v7.2.0`
-- **Upstream Release Commit**: `cdadb9eb5d0f86aacffff60776333e6f6b73a30a` (tree tag: `v7.2.0`)
+- **Binary Version**: `Droidspaces v7.6.0`
+- **Upstream Release Commit**: `863eed3ccdefc265566d8d11c3dcd48bad86b9d0` (tree tag: `v7.6.0`)
 - **Author & Maintainer**: [ravindu644](https://github.com/ravindu644) ([Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS))
 - **Toolchain**: Static Musl C compiler targeting Linux AArch64 (`arm64-v8a`)
-- **Build Timestamp**: `Nov 7 2026`
-- **Verification**: `su -c '/data/adb/modules/droidspaces/bin/droidspaces -v'` returns `Droidspaces v7.2.0`.
+- **Build Timestamp**: `Dec 16 2026`
+- **Verification**: `su -c '/data/adb/modules/droidspaces/bin/droidspaces -v'` returns `Droidspaces v7.6.0`.
 
 ---
 
@@ -123,16 +129,16 @@ Key highlights of the `v6.6` $\rightarrow$ `v7.0` upgrade:
 ## Installation & Deployment
 
 ### Method 1: Flashing Unified Magisk / KernelSU Module (Recommended)
-1. Build the module or download the pre-packaged zip from `dist/droidspaces-unified-v7.2.0.zip`.
+1. Build the module or download the pre-packaged zip from `dist/droidspaces-unified-v7.6.0.zip`.
 2. Open **KernelSU**, **Magisk**, or **APatch** Manager on your phone.
-3. Select **Modules** -> **Install from storage** -> choose `droidspaces-unified-v7.2.0.zip`.
+3. Select **Modules** -> **Install from storage** -> choose `droidspaces-unified-v7.6.0.zip`.
 4. Reboot the phone. The daemon starts automatically in the background on port `84`.
 
 ### Method 2: Fast Live Deployment via ADB (No Reboot)
 If you are actively developing:
 ```bash
 # Push and install the module live
-adb push dist/droidspaces-unified-v7.2.0.zip /data/local/tmp/droidspaces.zip
+adb push dist/droidspaces-unified-v7.6.0.zip /data/local/tmp/droidspaces.zip
 adb shell "su -c '/data/adb/ksu/bin/ksud module install /data/local/tmp/droidspaces.zip'"
 
 # Sync live files and restart the daemon
@@ -164,7 +170,7 @@ The build script will:
 1. Build the Svelte 5 frontend with Bun (`web/dist/`).
 2. Cross-compile the Android ARM64 Go binary (`bin/dsweb_arm64`) with embedded frontend assets.
 3. Compile the host development binary (`bin/dsweb` / `bin/dsweb.exe`).
-4. Package the unified flashable ZIP module into `dist/droidspaces-unified-v7.2.0.zip`.
+4. Package the unified flashable ZIP module into `dist/droidspaces-unified-v7.6.0.zip`.
 
 ---
 

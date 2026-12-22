@@ -72,6 +72,9 @@
   let forceCgroupV1 = false;
   let allowSwap = false;
   let allowSandboxing = true;
+  let unprivileged = false;
+  let cpusetCpus = '';
+  let isConverting = false;
   let customBinds = '';
   let runAtBoot = false;
   let runAtBootPriority = 1;
@@ -135,6 +138,8 @@
         forceCgroupV1 = Boolean(d.force_cgroupv1);
         allowSwap = Boolean(d.allow_swap);
         allowSandboxing = Boolean(d.allow_sandboxing);
+        unprivileged = Boolean(d.unprivileged);
+        cpusetCpus = d.cpuset_cpus || '';
         customBinds = Array.isArray(d.binds) ? d.binds.join('\n') : '';
         runAtBoot = Boolean(d.run_at_boot);
         runAtBootPriority = d.run_at_boot_priority || 1;
@@ -160,6 +165,35 @@
       toast.error('Error fetching config: ' + e.message);
     } finally {
       isLoading = false;
+    }
+  }
+
+  async function handleConvert() {
+    const target = !unprivileged;
+    const label = target ? 'unprivileged' : 'privileged';
+    if (!confirm(`Convert "${containerName}" to ${label}? The container stops and every file owner in its rootfs is moved. This usually takes a few seconds.`)) {
+      return;
+    }
+    isConverting = true;
+    try {
+      const res = await fetch(`/api/containers/${containerName}/convert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unprivileged: target }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        toast.success(`"${containerName}" is now ${label}.`);
+        await loadConfig();
+        onSaved();
+      } else {
+        toast.error('Conversion failed: ' + (json.error || 'Unknown error'));
+        await loadConfig();
+      }
+    } catch (e: any) {
+      toast.error('Conversion error: ' + e.message);
+    } finally {
+      isConverting = false;
     }
   }
 
@@ -205,6 +239,7 @@
         allow_sandboxing: allowSandboxing,
         memory: ramOptions[ramSliderIndex].value || '',
         cpus: cpuOptions[cpuSliderIndex].value || '',
+        cpuset_cpus: cpusetCpus.trim(),
         binds: customBinds ? customBinds.split('\n').map((b) => b.trim()).filter(Boolean) : [],
         run_at_boot: runAtBoot,
         run_at_boot_priority: runAtBoot ? runAtBootPriority : 0,
@@ -392,6 +427,12 @@
                   <span>2 Cores</span>
                   <span>4 Cores</span>
                 </div>
+                <input
+                  type="text"
+                  bind:value={cpusetCpus}
+                  placeholder="Pin to cores (--cpuset-cpus), e.g. 0-3,6"
+                  class="input-brutal w-full font-mono text-xs"
+                />
               </div>
 
               <!-- Allow Swap Toggle -->
@@ -473,7 +514,7 @@
                         id="edit-ports"
                         type="text"
                         bind:value={ports}
-                        placeholder="e.g. 8080:80, 2222:22/tcp"
+                        placeholder="e.g. 8080:80, 2222:22/tcp6, 5353:53/udp6"
                         class="input-brutal w-full font-mono text-xs"
                       />
                       <span class="text-[10px] text-muted">Format: HOST:CONTAINER[/tcp|udp] separated by commas.</span>
@@ -694,6 +735,28 @@
           <!-- Tab 4: System & Boot -->
           {#if activeTab === 'security'}
             <div class="space-y-4">
+              <!-- Container Type -->
+              <div class="p-4 bg-panel-alt rounded-lg border-2 border-line space-y-3">
+                <div class="flex items-center justify-between gap-3">
+                  <div>
+                    <span class="font-bold text-ink block">Container Type: {unprivileged ? 'Unprivileged' : 'Privileged'}</span>
+                    <span class="text-[11px] text-muted block">
+                      {unprivileged
+                        ? 'Root inside is an ordinary user on the phone (user namespace).'
+                        : 'Root inside is the device root, held back by Droidspaces.'}
+                      Converting stops the container and moves every rootfs file owner.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isConverting}
+                    on:click={handleConvert}
+                    class="btn-brutal font-black shrink-0"
+                  >
+                    {isConverting ? 'Converting...' : unprivileged ? 'Convert to privileged' : 'Convert to unprivileged'}
+                  </button>
+                </div>
+              </div>
               <!-- Auto-boot -->
               <div class="p-4 bg-panel-alt rounded-lg border-2 border-line space-y-3">
                 <div class="flex items-center justify-between">
@@ -789,7 +852,7 @@
               </div>
 
               <div>
-                <label for="edit-custom-binds" class="label-brutal">Custom Bind Mounts (/host:/container[:ro] per line)</label>
+                <label for="edit-custom-binds" class="label-brutal">Custom Bind Mounts (/host:/container[:ro][:owner] per line)</label>
                 <textarea
                   id="edit-custom-binds"
                   bind:value={customBinds}

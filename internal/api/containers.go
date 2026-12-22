@@ -220,6 +220,19 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 	s.sendJSON(w, http.StatusNotFound, nil, "endpoint not found")
 }
 
+// POST /api/containers/stop-all stops every running container at once.
+func (s *Server) handleStopAll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		s.sendJSON(w, http.StatusMethodNotAllowed, nil, "method not allowed")
+		return
+	}
+	if err := s.client.StopAll(); err != nil {
+		s.sendJSON(w, http.StatusInternalServerError, nil, err.Error())
+		return
+	}
+	s.sendJSON(w, http.StatusOK, map[string]string{"message": "all containers stopped"}, "")
+}
+
 func (s *Server) handleLifecycleRoute(w http.ResponseWriter, r *http.Request, name, action string) {
 	switch action {
 	case "start":
@@ -258,6 +271,18 @@ func (s *Server) handleLifecycleRoute(w http.ResponseWriter, r *http.Request, na
 			return
 		}
 		s.sendJSON(w, http.StatusOK, model.ExecResponse{Output: out, ExitCode: 0}, "")
+	case "convert":
+		var req model.ConvertRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			s.sendJSON(w, http.StatusBadRequest, nil, err.Error())
+			return
+		}
+		log, err := s.client.ConvertContainer(name, req.Unprivileged)
+		if err != nil {
+			s.sendJSON(w, http.StatusInternalServerError, map[string]string{"log": log}, err.Error())
+			return
+		}
+		s.sendJSON(w, http.StatusOK, map[string]string{"message": "container converted", "log": log}, "")
 	case "clone":
 		var req model.CloneRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {

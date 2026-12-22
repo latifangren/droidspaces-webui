@@ -193,6 +193,31 @@
     confirmShow = true;
   }
 
+  async function stopAllContainers() {
+    const running = containersData?.running?.length || 0;
+    confirmTitle = 'Stop All Containers';
+    confirmMessage = `Stop all ${running} running container(s) at once?`;
+    confirmButtonText = 'Stop All';
+    confirmDestructive = false;
+    confirmAction = async () => {
+      confirmShow = false;
+      toast.info('Stopping all containers...');
+      try {
+        const res = await fetch('/api/containers/stop-all', { method: 'POST' });
+        const json = await res.json();
+        if (json.success) {
+          toast.success('All containers stopped.');
+          onRefresh();
+        } else {
+          toast.error(json.error || 'Failed to stop all containers');
+        }
+      } catch (e: any) {
+        toast.error('Error: ' + e.message);
+      }
+    };
+    confirmShow = true;
+  }
+
   async function restartContainer(cname: string) {
     toast.info(`Restarting "${cname}"...`);
     try {
@@ -415,6 +440,17 @@
           Stopped ({containersData?.stopped?.length || 0})
         </button>
       </div>
+
+      <!-- Stop All Button -->
+      <button
+        on:click={stopAllContainers}
+        disabled={!containersData?.running?.length}
+        class="btn-brutal flex items-center gap-1.5 disabled:opacity-40"
+        title="Stop every running container (stop --all)"
+      >
+        <Square size={15} class="text-red-500" />
+        <span class="hidden md:inline">Stop All</span>
+      </button>
 
       <!-- Boot Order Button -->
       <button

@@ -61,6 +61,8 @@
   let volatileMode = false;
   let allowSandboxing = true;
   let allowSwap = false;
+  let unprivileged = false;
+  let cpusetCpus = '';
   let customBinds = '';
   let runAtBoot = false;
   let runAtBootPriority = 1;
@@ -205,6 +207,8 @@
     if (prefill.custom_init !== undefined) customInit = prefill.custom_init || '';
     if (prefill.env_vars) envVars = Array.isArray(prefill.env_vars) ? prefill.env_vars.join('\\n') : prefill.env_vars;
     if (prefill.binds) customBinds = Array.isArray(prefill.binds) ? prefill.binds.join('\\n') : prefill.binds;
+    if (prefill.unprivileged !== undefined) unprivileged = prefill.unprivileged;
+    if (prefill.cpuset_cpus !== undefined) cpusetCpus = prefill.cpuset_cpus || '';
     if (prefill.allow_sandboxing !== undefined) {
       allowSandboxing = prefill.allow_sandboxing;
     }
@@ -302,6 +306,8 @@
     pulseAudio = false;
     volatileMode = false;
     allowSandboxing = true;
+    unprivileged = false;
+    cpusetCpus = '';
     customBinds = '';
     runAtBoot = false;
     runAtBootPriority = 1;
@@ -476,6 +482,8 @@
       memory: ramOptions[ramSliderIndex].value || undefined,
       allow_swap: ramOptions[ramSliderIndex].value ? allowSwap : undefined,
       cpus: cpuOptions[cpuSliderIndex].value || undefined,
+      unprivileged,
+      cpuset_cpus: cpusetCpus.trim() || undefined,
       binds: customBinds ? customBinds.split('\n').map((b) => b.trim()).filter(Boolean) : undefined,
       run_at_boot: runAtBoot,
       run_at_boot_priority: runAtBoot ? runAtBootPriority : 0,
@@ -922,6 +930,12 @@
               bind:value={cpuSliderIndex}
               class="w-full accent-primary cursor-pointer"
             />
+            <input
+              type="text"
+              bind:value={cpusetCpus}
+              placeholder="Pin to cores (--cpuset-cpus), e.g. 0-3,6"
+              class="input-brutal w-full font-mono text-xs"
+            />
           </div>
         </div>
 
@@ -948,6 +962,24 @@
                 />
               </div>
             {/if}
+          </label>
+
+          <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line cursor-pointer col-span-1 sm:col-span-2">
+            <input
+              type="checkbox"
+              bind:checked={unprivileged}
+              on:change={() => { if (unprivileged) { androidStorage = false; hwAccess = false; if (net === 'host') net = 'nat'; } }}
+              class="w-4 h-4 accent-primary cursor-pointer"
+            />
+            <div>
+              <span class="text-xs font-black uppercase text-ink flex items-center gap-1.5">
+                <Shield size={13} class="text-lime" /> Unprivileged Container (--unprivileged)
+                {#if kernelCapabilities && kernelCapabilities.user_ns === 0}
+                  <span class="text-[9px] text-amber-500 font-mono font-bold">(No user_ns)</span>
+                {/if}
+              </span>
+              <span class="text-[10px] text-muted block">Root inside is an ordinary user on the phone (user namespace). The rootfs owners are converted before first start; /sdcard, hardware access and host networking turn off.</span>
+            </div>
           </label>
 
           <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line cursor-pointer">
@@ -1052,7 +1084,7 @@
                 <input
                   type="text"
                   bind:value={ports}
-                  placeholder="8080:80, 2222:22"
+                  placeholder="8080:80, 2222:22/tcp6, 5353:53/udp6"
                   class="input-brutal w-full font-mono text-xs"
                 />
               </div>
@@ -1201,11 +1233,11 @@
                 ></textarea>
               </div>
               <div>
-                <label class="label-brutal">Custom Bind Mounts (/host:/container per line)</label>
+                <label class="label-brutal">Custom Bind Mounts (/host:/container[:ro][:owner] per line)</label>
                 <textarea
                   bind:value={customBinds}
                   rows="2"
-                  placeholder="/data/data/com.termux/files:/termux"
+                  placeholder="/data/data/com.termux/files:/termux&#10;/sdcard/Download:/download:ro:owner"
                   class="input-brutal w-full font-mono text-xs"
                 ></textarea>
               </div>

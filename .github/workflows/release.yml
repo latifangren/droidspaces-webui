@@ -148,7 +148,7 @@ jobs:
           TAG="${{ steps.config.outputs.tag }}"
           MODULE_ZIP="droidspaces-unified-${TAG}.zip"
           VCODE=$(grep '^versionCode=' deploy/magisk/module.prop | cut -d= -f2)
-          [ -z "$VCODE" ] && VCODE=7200
+          [ -z "$VCODE" ] && VCODE=7600
 
           cat << EOF > update.json
           {
