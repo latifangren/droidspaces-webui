@@ -281,7 +281,7 @@ func ListTemplates() []model.TemplateInfo {
 			continue
 		}
 		for _, entry := range entries {
-			if strings.HasPrefix(entry.Name(), ".staging-") || strings.HasPrefix(entry.Name(), ".trash-") {
+			if strings.HasPrefix(entry.Name(), ".staging-") || strings.HasPrefix(entry.Name(), ".trash-") || entry.Name() == archiveCacheDirName {
 				continue
 			}
 			fullPath := filepath.Join(sDir, entry.Name())
@@ -700,23 +700,14 @@ func StartDownload(templateID string) error {
 	}
 
 	go func() {
-
-		out, err := os.Create(tmpArchive)
-		if err != nil {
-			setJobError(fmt.Sprintf("create file failed: %v", err))
-			return
-		}
-
 		dialer := &net.Dialer{
 			Timeout:  15 * time.Second,
 			Resolver: net.DefaultResolver,
 		}
-
-		tlsConfig := createSecureTLSConfig()
 		client := &http.Client{
 			Transport: &http.Transport{
 				DialContext:     dialer.DialContext,
-				TLSClientConfig: tlsConfig,
+				TLSClientConfig: createSecureTLSConfig(),
 			},
 			Timeout: 30 * time.Minute,
 		}
@@ -724,35 +715,17 @@ func StartDownload(templateID string) error {
 		downloadURL := resolveDownloadURL(t, client)
 		log.Printf("[templates] Starting download for %s from %s", t.ID, downloadURL)
 
-		req, err := http.NewRequest("GET", downloadURL, nil)
-		if err != nil {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("create request failed: %v", err))
-			return
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 Droidspaces-WebUI/1.0 (Android aarch64)")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("download failed: %v", err))
-			return
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("server returned HTTP %d %s", resp.StatusCode, resp.Status))
-			return
-		}
-
-		contentLength := resp.ContentLength
-		pw := &progressWriter{
-			total: contentLength,
-			onProgress: func(downloaded, total int64) {
+		spec, hasSource := checksumSourceFor(downloadURL)
+		err := downloadVerifiedArchive(client, downloadRequest{
+			TemplateID: t.ID,
+			Type:       t.Type,
+			URL:        downloadURL,
+			Dest:       tmpArchive,
+			CacheDir:   filepath.Join(storage, archiveCacheDirName),
+			PinnedSHA:  t.SHA256,
+			Checksum:   spec,
+			HasSource:  hasSource,
+			OnProgress: func(downloaded, total int64) {
 				downloadLock.Lock()
 				if total > 0 {
 					pct := float64(downloaded) / float64(total) * 100
@@ -765,25 +738,10 @@ func StartDownload(templateID string) error {
 				}
 				downloadLock.Unlock()
 			},
-		}
-
-		if _, err := io.Copy(out, io.TeeReader(resp.Body, pw)); err != nil {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("streaming failed: %v", err))
+		})
+		if err != nil {
+			setJobError(err.Error())
 			return
-		}
-		out.Close()
-
-		if t.SHA256 != "" {
-			downloadLock.Lock()
-			jobProgress = "Verifying SHA-256 integrity..."
-			downloadLock.Unlock()
-			if err := verifySHA256(tmpArchive, t.SHA256); err != nil {
-				_ = os.Remove(tmpArchive)
-				setJobError(fmt.Sprintf("integrity verification failed: %v", err))
-				return
-			}
 		}
 
 		log.Printf("[templates] Download complete for %s, extracting to %s", t.ID, targetDir)
@@ -806,10 +764,13 @@ func StartDownload(templateID string) error {
 
 		warning := ""
 		if t.Type == "img" {
-			// Fixes run inside a directory rootfs; for a disk image they
-			// would write etc/ beside the image instead of inside it.
-			warning = "post-extract fixes skipped for disk image template"
-			log.Printf("[templates] %s: %s", t.ID, warning)
+			// Loop-mount the image and run the fixes jailed inside it;
+			// only a mount that cannot be made degrades to a warning.
+			if err := rootfsarchive.ApplyPostExtractFixesToImage(
+				filepath.Join(staging, "rootfs.img")); err != nil {
+				warning = fmt.Sprintf("post-extract fixes skipped for disk image: %v", err)
+				log.Printf("[templates] %s: %s", t.ID, warning)
+			}
 		} else if err := applyPostExtractFixes(staging); err != nil {
 			warning = fmt.Sprintf("post-extract fixes failed: %v", err)
 			log.Printf("[templates] %s: %s", t.ID, warning)

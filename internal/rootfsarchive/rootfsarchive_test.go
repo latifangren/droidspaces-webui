@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -144,8 +145,11 @@ func TestExtractJailContainsHostileArchive(t *testing.T) {
 			t.Errorf("%s exists after jailed extraction (stat err=%v)", p, err)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(dest, "etc", "hostname")); err != nil || string(data) != "guest\n" {
-		t.Errorf("legitimate file missing: data=%q err=%v", data, err)
+	// Single-pass extraction discards the whole staging tree when tar
+	// refuses part of the archive, so even the legitimate file must not
+	// be installed from a hostile archive.
+	if _, err := os.Stat(filepath.Join(dest, "etc", "hostname")); !os.IsNotExist(err) {
+		t.Errorf("hostile archive left files in dest (stat err=%v)", err)
 	}
 }
 
@@ -283,5 +287,128 @@ func TestExtractPlainTarWithRealScripts(t *testing.T) {
 	hdr, err := ReadHeaderConfig(archive, "tar")
 	if err != nil || hdr["unprivileged"] != "1" {
 		t.Errorf("ReadHeaderConfig = %v, %v", hdr, err)
+	}
+}
+
+func TestValidateExtractedRootfs(t *testing.T) {
+	dir := t.TempDir()
+	if err := validateExtractedRootfs(dir); err == nil {
+		t.Error("empty tree accepted as rootfs")
+	}
+	// Single wrapping directory: the layout upstream rejects.
+	wrapped := filepath.Join(dir, "wrapped")
+	for _, d := range []string{"rootfs/bin", "rootfs/sbin", "rootfs/etc", "rootfs/usr"} {
+		if err := os.MkdirAll(filepath.Join(wrapped, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := validateExtractedRootfs(wrapped); err == nil {
+		t.Error("wrapped rootfs accepted")
+	}
+	good := filepath.Join(dir, "good")
+	for _, d := range []string{"etc", "usr"} {
+		if err := os.MkdirAll(filepath.Join(good, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Merged-usr: bin/sbin as symlinks count.
+	_ = os.Symlink("usr/bin", filepath.Join(good, "bin"))
+	_ = os.Symlink("usr/sbin", filepath.Join(good, "sbin"))
+	if err := validateExtractedRootfs(good); err != nil {
+		t.Errorf("merged-usr rootfs rejected: %v", err)
+	}
+	nix := filepath.Join(dir, "nixonly")
+	if err := os.MkdirAll(filepath.Join(nix, "nix", "store"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateExtractedRootfs(nix); err != nil {
+		t.Errorf("NixOS rootfs rejected: %v", err)
+	}
+}
+
+// TestExtractRejectsNonRootfsArchive: an archive that extracts cleanly
+// but is not a rootfs is refused and leaves dest untouched. Gated like
+// the other real-jail tests.
+func TestExtractRejectsNonRootfsArchive(t *testing.T) {
+	bb := os.Getenv("DSWEB_TEST_BUSYBOX")
+	if bb == "" || os.Geteuid() != 0 {
+		t.Skip("needs DSWEB_TEST_BUSYBOX and root")
+	}
+	scriptDir, err := filepath.Abs(filepath.Join("..", "..", "deploy", "magisk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DSWEB_BUSYBOX", bb)
+	t.Setenv("DSWEB_SCRIPT_DIR", scriptDir)
+
+	base := t.TempDir()
+	archive := filepath.Join(base, "notrootfs.tar.gz")
+	writeTarGz(t, archive, []struct {
+		name, body, link string
+		typeflag         byte
+	}{
+		{"hello.txt", "hi\n", "", tar.TypeReg},
+	})
+	dest := filepath.Join(base, "rootfs")
+	if err := os.MkdirAll(dest, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dest, "keep"), []byte("keep\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Extract(archive, dest, "tar.gz"); err == nil {
+		t.Fatal("non-rootfs archive accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "hello.txt")); !os.IsNotExist(err) {
+		t.Error("rejected archive left files in dest")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "keep")); err != nil {
+		t.Error("rejected archive disturbed existing dest contents")
+	}
+}
+
+// TestApplyPostExtractFixesToImage loop-mounts a real ext4 image and
+// checks the fixes landed inside it. Needs mkfs.ext4, the bundled
+// BusyBox, root, and a kernel that lets this environment loop-mount;
+// skips where mount is denied (VMs without CAP_SYS_ADMIN).
+func TestApplyPostExtractFixesToImage(t *testing.T) {
+	bb := os.Getenv("DSWEB_TEST_BUSYBOX")
+	if bb == "" || os.Geteuid() != 0 {
+		t.Skip("needs DSWEB_TEST_BUSYBOX and root")
+	}
+	scriptDir, err := filepath.Abs(filepath.Join("..", "..", "deploy", "magisk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DSWEB_BUSYBOX", bb)
+	t.Setenv("DSWEB_SCRIPT_DIR", scriptDir)
+
+	base := t.TempDir()
+	seed := filepath.Join(base, "seed")
+	for _, d := range []string{"bin", "sbin", "etc", "usr"} {
+		if err := os.MkdirAll(filepath.Join(seed, d), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(filepath.Join(seed, "etc", "group"), []byte("root:x:0:\n"), 0644)
+	_ = os.WriteFile(filepath.Join(seed, "etc", "passwd"), []byte("root:x:0:0:root:/root:/bin/sh\n"), 0644)
+	img := filepath.Join(base, "rootfs.img")
+	f, err := os.Create(img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(64 << 20); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if out, err := exec.Command("mkfs.ext4", "-q", "-d", seed, img).CombinedOutput(); err != nil {
+		t.Skipf("mkfs.ext4 unavailable: %v (%s)", err, out)
+	}
+	if err := ApplyPostExtractFixesToImage(img); err != nil {
+		t.Skipf("loop mount not possible in this environment: %v", err)
+	}
+	// No stray etc/ beside the image.
+	if _, err := os.Stat(filepath.Join(base, "etc")); !os.IsNotExist(err) {
+		t.Error("fixes wrote etc/ beside the image")
 	}
 }

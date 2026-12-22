@@ -120,12 +120,21 @@ func KindFromName(name string) string {
 	}
 }
 
-// Extract unpacks archivePath into destDir with tar jailed in destDir.
+// Extract unpacks archivePath into destDir with tar jailed in a staging
+// sibling of destDir, in a single pass over the archive: the member list
+// streams past while tar extracts, the extracted tree is validated as a
+// Linux rootfs, and only then are its entries moved into destDir. A
+// hostile or invalid archive therefore never leaves a partial tree in
+// destDir, and the archive is read once instead of being validated,
+// listed, and extracted in three passes.
+//
 // The archive's host header members (container.config, container.env) are
 // excluded: they describe the exporting host, and extracting them would
-// leave its settings and secrets in the guest's root. Owners are taken as
-// the numbers in the archive, never looked up by name in a passwd the same
-// archive is still writing.
+// leave its settings and secrets in the guest's root. A hardlink alias to
+// an excluded header fails inside tar (its target was never extracted),
+// which refuses the whole archive. Owners are taken as the numbers in
+// the archive, never looked up by name in a passwd the same archive is
+// still writing.
 func Extract(archivePath, destDir, kind string) error {
 	flag, err := tarFlag(kind)
 	if err != nil {
@@ -154,18 +163,17 @@ func Extract(archivePath, destDir, kind string) error {
 	if detected, derr := detectKind(archivePath); derr == nil && detected != "" {
 		if f, ferr := tarFlag(detected); ferr == nil {
 			flag = f
-			kind = detected
 		}
 	}
 	if err := checkFreeSpace(archivePath, destDir); err != nil {
 		return err
 	}
-	if err := validate(archivePath, bb); err != nil {
+
+	staging, err := os.MkdirTemp(filepath.Dir(destDir), ".ds-extract-*")
+	if err != nil {
 		return err
 	}
-	if err := rejectHeaderHardlinks(archivePath, kind, bb); err != nil {
-		return err
-	}
+	defer os.RemoveAll(staging)
 
 	f, err := os.Open(archivePath)
 	if err != nil {
@@ -173,15 +181,93 @@ func Extract(archivePath, destDir, kind string) error {
 	}
 	defer f.Close()
 
-	cmd := exec.Command(shellPath(), jail, destDir, "tar", flag, "-",
+	// -v streams member names on stdout while extracting: one pass both
+	// unpacks and proves what was unpacked. Header members must never
+	// appear (they are excluded); if one does, refuse the archive.
+	verboseFlag := strings.Replace(flag, "pf", "pvf", 1)
+	ctx, cancel := context.WithTimeout(context.Background(), extractTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, shellPath(), jail, staging, "tar", verboseFlag, "-",
 		"--numeric-owner",
 		"--exclude=container.config", "--exclude=./container.config",
 		"--exclude=container.env", "--exclude=./container.env")
 	cmd.Stdin = f
 	cmd.Env = append(os.Environ(), "BUSYBOX_PATH="+bb)
-	if out, err := runCapped(cmd, extractTimeout); err != nil {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr := &cappedBuffer{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	headerLeaked := ""
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		name := strings.TrimPrefix(strings.TrimSpace(scanner.Text()), "./")
+		if name == "container.config" || name == "container.env" {
+			headerLeaked = name
+		}
+	}
+	runErr := cmd.Wait()
+	if ctx.Err() == context.DeadlineExceeded {
+		return fmt.Errorf("jailed extraction timed out after %s", extractTimeout)
+	}
+	if runErr != nil {
 		return fmt.Errorf("jailed extraction failed: %w (output: %s)",
-			err, strings.TrimSpace(out))
+			runErr, strings.TrimSpace(stderr.buf.String()))
+	}
+	if headerLeaked != "" {
+		return fmt.Errorf("archive header member %s was extracted despite exclusion, refusing", headerLeaked)
+	}
+	if err := validateExtractedRootfs(staging); err != nil {
+		return err
+	}
+	return moveTreeInto(staging, destDir)
+}
+
+// validateExtractedRootfs confirms an extracted tree looks like a Linux
+// rootfs: top-level bin, sbin, etc and usr (merged-usr symlinks count,
+// Lstat does not follow them), or a top-level nix/ store for NixOS. A
+// single wrapping top-level directory fails, as it would extract to the
+// wrong layout anyway. This replaces the old validate_rootfs.sh pre-pass
+// over the archive; the bundled script stays for upstream parity but the
+// extractor no longer reads the archive twice.
+func validateExtractedRootfs(dir string) error {
+	if _, err := os.Lstat(filepath.Join(dir, "nix")); err == nil {
+		return nil
+	}
+	var missing []string
+	for _, name := range []string{"bin", "sbin", "etc", "usr"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); err != nil {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("archive does not look like a Linux rootfs: missing top-level %s",
+			strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// moveTreeInto renames every entry of staging into destDir, replacing
+// same-named entries. Staging is a sibling of destDir, so renames stay
+// on one filesystem and preserve owners, modes and symlinks exactly.
+func moveTreeInto(staging, destDir string) error {
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		dst := filepath.Join(destDir, e.Name())
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		if err := os.Rename(filepath.Join(staging, e.Name()), dst); err != nil {
+			return fmt.Errorf("installing extracted %s: %w", e.Name(), err)
+		}
 	}
 	return nil
 }
@@ -221,27 +307,6 @@ func cleanDestDir(destDir string) (string, error) {
 	return abs, nil
 }
 
-// validate confirms the archive actually contains a Linux rootfs, without
-// extracting it. A missing validator fails closed, like upstream: the
-// rootfs is later run as root, so an unverified one is never installed.
-func validate(archivePath, bb string) error {
-	script := ScriptPath("validate_rootfs.sh")
-	if script == "" {
-		return fmt.Errorf("%w: validate_rootfs.sh not found; refusing to install an unverified rootfs",
-			ErrJailUnavailable)
-	}
-	cmd := exec.Command(shellPath(), script, archivePath)
-	cmd.Env = append(os.Environ(), "BUSYBOX_PATH="+bb)
-	if out, err := runCapped(cmd, validateTimeout); err != nil {
-		reason := strings.TrimSpace(out)
-		if reason == "" {
-			reason = "archive does not look like a Linux rootfs"
-		}
-		return fmt.Errorf("rootfs validation failed: %s", reason)
-	}
-	return nil
-}
-
 // ApplyPostExtractFixes runs the bundled post_extract_fixes.sh jailed in
 // the freshly extracted rootfs, exactly as upstream does: the script text
 // is handed to the jail's own BusyBox ash, so no program from the archive
@@ -272,6 +337,51 @@ func ApplyPostExtractFixes(destDir string) error {
 	return nil
 }
 
+// ApplyPostExtractFixesToImage loop-mounts an ext4 rootfs image and runs
+// the post-extract fixes jailed inside the mountpoint, so the fixes land
+// in the image instead of in a stray etc/ beside it. The mount options
+// mirror sparsemgr.sh (which has no mount-only command); the image is
+// always unmounted again, including when the fixes fail. A mount that
+// cannot be made is an error the caller surfaces as a warning, never a
+// silent success.
+func ApplyPostExtractFixesToImage(imgPath string) error {
+	imgPath, err := cleanArchivePath(imgPath)
+	if err != nil {
+		return err
+	}
+	bb := BusyBoxPath()
+	if bb == "" {
+		return fmt.Errorf("%w: busybox not found; cannot mount rootfs image", ErrJailUnavailable)
+	}
+	mountpoint, err := os.MkdirTemp(filepath.Dir(imgPath), ".ds-imgmnt-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(mountpoint)
+
+	mount := exec.Command(bb, "mount", "-t", "ext4",
+		"-o", "loop,rw,nosuid,nodev,noatime,nodiratime,data=ordered,commit=30",
+		imgPath, mountpoint)
+	if out, err := runCapped(mount, time.Minute); err != nil {
+		// System mount as fallback, same order sparsemgr.sh tries.
+		_ = os.MkdirAll(mountpoint, 0755)
+		mount = exec.Command("mount", "-t", "ext4",
+			"-o", "loop,rw,nosuid,nodev,noatime,nodiratime,data=ordered,commit=30",
+			imgPath, mountpoint)
+		if out2, err2 := runCapped(mount, time.Minute); err2 != nil {
+			return fmt.Errorf("mounting rootfs image failed: %v (%s); system mount: %v (%s)",
+				err, strings.TrimSpace(out), err2, strings.TrimSpace(out2))
+		}
+	}
+	defer func() {
+		umount := exec.Command(bb, "umount", mountpoint)
+		if _, err := runCapped(umount, time.Minute); err != nil {
+			_ = exec.Command("umount", mountpoint).Run()
+		}
+	}()
+	return ApplyPostExtractFixes(mountpoint)
+}
+
 // machineID returns a fresh UUID for the rootfs /etc/machine-id. The jail
 // has no /proc, so the value is generated out here and passed in.
 func machineID() string {
@@ -293,7 +403,7 @@ func machineID() string {
 // download job or a restore request forever. Output is capped so a
 // chatty or hostile archive cannot grow daemon memory without bound.
 var (
-	validateTimeout = 10 * time.Minute
+	validateTimeout = 10 * time.Minute // header-config read
 	extractTimeout  = 30 * time.Minute
 	fixesTimeout    = 5 * time.Minute
 )
@@ -372,57 +482,6 @@ func checkFreeSpace(archivePath, destDir string) error {
 	if free < uint64(info.Size()) {
 		return fmt.Errorf("not enough free space to extract: archive is %d bytes, only %d free at %s",
 			info.Size(), free, destDir)
-	}
-	return nil
-}
-
-// rejectHeaderHardlinks scans the member list for hardlinks whose target
-// is an excluded host header member. Name-based --exclude alone would
-// let an alias member (etc/alias -> container.env) smuggle the header
-// contents, secrets included, into the guest.
-func rejectHeaderHardlinks(archivePath, kind, bb string) error {
-	flag, err := tarFlag(kind)
-	if err != nil {
-		return err
-	}
-	listFlag := strings.Replace(flag, "x", "tv", 1)
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), validateTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bb, "tar", listFlag, "-")
-	cmd.Stdin = f
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	var alias string
-	for scanner.Scan() {
-		line := scanner.Text()
-		idx := strings.LastIndex(line, " link to ")
-		if idx < 0 {
-			continue
-		}
-		target := strings.TrimSpace(line[idx+len(" link to "):])
-		target = strings.TrimPrefix(target, "./")
-		if target == "container.config" || target == "container.env" {
-			alias = line
-			break
-		}
-	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	if alias != "" {
-		return fmt.Errorf("archive contains a hardlink alias to a host header member, refusing to extract: %s",
-			strings.TrimSpace(alias))
 	}
 	return nil
 }

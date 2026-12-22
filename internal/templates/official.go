@@ -16,7 +16,7 @@ import (
 	"github.com/latifangren/droidspaces-webui/internal/model"
 )
 
-const officialRepoURL = "https://raw.githubusercontent.com/Droidspaces/Droidspaces-rootfs-builder/main/rootfs.json"
+var officialRepoURL = "https://raw.githubusercontent.com/Droidspaces/Droidspaces-rootfs-builder/main/rootfs.json"
 
 type officialRootfsEntry struct {
 	Author       string `json:"author"`
@@ -33,44 +33,89 @@ type officialRootfsEntry struct {
 }
 
 var (
-	officialCacheLock sync.RWMutex
-	officialCached    []model.TemplateInfo
-	officialLastFetch time.Time
+	officialCacheLock  sync.RWMutex
+	officialCached     []model.TemplateInfo
+	officialLastFetch  time.Time
+	officialRefreshing bool
+	officialEmbedded   []model.TemplateInfo
+	officialEmbedOnce  sync.Once
 )
 
-// GetOfficialTemplates returns pre-built official Droidspaces rootfs templates.
-// It tries to fetch the latest catalog from Droidspaces-rootfs-builder and falls back to embedded data.
+// officialRefreshInterval is how long a fetched catalog stays fresh.
+var officialRefreshInterval = 1 * time.Hour
+
+// GetOfficialTemplates returns pre-built official Droidspaces rootfs
+// templates without ever blocking on the network: it serves the last
+// fetched catalog (or the embedded fallback before the first fetch) and
+// refreshes a stale catalog in a background goroutine, guarded so only
+// one refresh runs at a time. Listing templates must stay instant even
+// when GitHub is unreachable.
 func GetOfficialTemplates() []model.TemplateInfo {
 	officialCacheLock.RLock()
-	if len(officialCached) > 0 && time.Since(officialLastFetch) < 1*time.Hour {
-		res := make([]model.TemplateInfo, len(officialCached))
-		copy(res, officialCached)
-		officialCacheLock.RUnlock()
-		return res
-	}
+	cached := officialCached
+	stale := len(cached) == 0 || time.Since(officialLastFetch) >= officialRefreshInterval
 	officialCacheLock.RUnlock()
 
-	// Fetch or fallback
-	entries := fetchOfficialEntries()
-	var templates []model.TemplateInfo
-
-	for _, entry := range entries {
-		// Filter for aarch64 (or 64-bit arm) by default
-		if entry.Architecture != "aarch64" && entry.Architecture != "" {
-			continue
-		}
-		t := convertOfficialEntry(entry)
-		templates = append(templates, t)
+	if stale {
+		refreshOfficialInBackground()
 	}
+	if len(cached) == 0 {
+		cached = embeddedOfficialTemplates()
+	}
+	res := make([]model.TemplateInfo, len(cached))
+	copy(res, cached)
+	return res
+}
 
+func refreshOfficialInBackground() {
 	officialCacheLock.Lock()
-	officialCached = templates
-	officialLastFetch = time.Now()
-	res := make([]model.TemplateInfo, len(officialCached))
-	copy(res, officialCached)
+	if officialRefreshing {
+		officialCacheLock.Unlock()
+		return
+	}
+	officialRefreshing = true
 	officialCacheLock.Unlock()
 
-	return res
+	go func() {
+		defer func() {
+			officialCacheLock.Lock()
+			officialRefreshing = false
+			officialCacheLock.Unlock()
+		}()
+		entries := fetchOfficialEntries()
+		var templates []model.TemplateInfo
+		for _, entry := range entries {
+			if entry.Architecture != "aarch64" && entry.Architecture != "" {
+				continue
+			}
+			templates = append(templates, convertOfficialEntry(entry))
+		}
+		if len(templates) == 0 {
+			return
+		}
+		officialCacheLock.Lock()
+		officialCached = templates
+		officialLastFetch = time.Now()
+		officialCacheLock.Unlock()
+	}()
+}
+
+// embeddedOfficialTemplates parses the bundled catalog snapshot once.
+func embeddedOfficialTemplates() []model.TemplateInfo {
+	officialEmbedOnce.Do(func() {
+		var entries []officialRootfsEntry
+		if err := json.Unmarshal([]byte(embeddedOfficialRootfsJSON), &entries); err != nil {
+			log.Printf("[templates] Failed to parse embedded official rootfs JSON: %v", err)
+			return
+		}
+		for _, entry := range entries {
+			if entry.Architecture != "aarch64" && entry.Architecture != "" {
+				continue
+			}
+			officialEmbedded = append(officialEmbedded, convertOfficialEntry(entry))
+		}
+	})
+	return officialEmbedded
 }
 
 func fetchOfficialEntries() []officialRootfsEntry {
@@ -88,12 +133,9 @@ func fetchOfficialEntries() []officialRootfsEntry {
 		}
 	}
 
-	// Fallback to embedded data if offline or unreachable
-	var fallback []officialRootfsEntry
-	if err := json.Unmarshal([]byte(embeddedOfficialRootfsJSON), &fallback); err != nil {
-		log.Printf("[templates] Failed to parse embedded official rootfs JSON: %v", err)
-	}
-	return fallback
+	// Offline or unreachable: caller keeps serving the previous cache
+	// (or the embedded snapshot before the first successful fetch).
+	return nil
 }
 
 func convertOfficialEntry(entry officialRootfsEntry) model.TemplateInfo {
