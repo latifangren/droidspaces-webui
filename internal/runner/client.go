@@ -348,6 +348,9 @@ var pidsDirs = []string{
 }
 
 func (c *Client) pruneStalePID(name string) {
+	if !safeContainerNameRegex.MatchString(name) {
+		return
+	}
 	c.cleanupRogueConfigs()
 	for _, pdir := range pidsDirs {
 		pidFile := filepath.Join(pdir, name+".pid")
@@ -810,6 +813,9 @@ func (c *Client) restartInternal(name string) error {
 }
 
 func (c *Client) Delete(name string) error {
+	if !safeContainerNameRegex.MatchString(name) {
+		return fmt.Errorf("invalid container name: %s", name)
+	}
 	unlock, err := c.tryLockContainer(name, "delete")
 	if err != nil {
 		return err
@@ -1011,6 +1017,12 @@ func (c *Client) ExecHost(command string) (string, error) {
 }
 
 func (c *Client) Export(name, outputPath string) error {
+	if !safeContainerNameRegex.MatchString(name) {
+		return fmt.Errorf("invalid container name: %s", name)
+	}
+	if !filepath.IsAbs(outputPath) || strings.ContainsRune(outputPath, '\x00') {
+		return fmt.Errorf("invalid export output path")
+	}
 	scriptCandidates := []string{
 		"/data/local/Droidspaces/bin/export_container.sh",
 		"/data/adb/modules/droidspaces/bin/export_container.sh",
@@ -1097,11 +1109,14 @@ func (c *Client) ListBackups(name string) ([]model.ContainerBackupInfo, error) {
 
 func (c *Client) DeleteBackup(filename string) error {
 	cleanName := filepath.Base(filename)
-	if cleanName == "." || cleanName == "/" || cleanName == "" {
+	if cleanName == "." || cleanName == ".." || cleanName == "/" || cleanName == "" {
 		return fmt.Errorf("invalid backup filename")
 	}
-	bDir := GetBackupsDir()
+	bDir := filepath.Clean(GetBackupsDir())
 	target := filepath.Join(bDir, cleanName)
+	if !strings.HasPrefix(target, bDir+string(filepath.Separator)) {
+		return fmt.Errorf("invalid backup filename")
+	}
 	if _, err := os.Stat(target); err != nil {
 		if os.IsNotExist(err) {
 			return os.ErrNotExist

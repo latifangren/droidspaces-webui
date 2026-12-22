@@ -85,7 +85,11 @@ func hashPasswordWithIterations(password, salt string, iterations int) string {
 	return hex.EncodeToString(pbkdf2SHA256([]byte(password), []byte(salt), iterations, passwordHashKeyLength))
 }
 
+// legacyHashPassword verifies pre-PBKDF2 password records only; a
+// successful legacy login is immediately rehashed with PBKDF2. It must
+// stay until every stored record has migrated, or those users lock out.
 func legacyHashPassword(password, salt string) string {
+	// codeql[go/weak-sensitive-data-hashing] verify-only migration path for legacy records, rehashed to PBKDF2 on login; never used to store new passwords
 	h := sha256.New()
 	h.Write([]byte(salt + ":" + password))
 	return hex.EncodeToString(h.Sum(nil))

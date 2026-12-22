@@ -53,10 +53,35 @@ type mountEntry struct {
 }
 
 // ProbeStorage analyzes path against mount table to determine rootfs capabilities.
+// validateUserStoragePath checks a user-chosen storage path. Choosing the
+// volume to probe or create an image on is the feature itself (authenticated
+// root daemon), so no allowlist applies; the path must still be absolute,
+// clean, and free of NUL bytes.
+func validateUserStoragePath(p string) (string, error) {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || strings.ContainsRune(trimmed, '\x00') {
+		return "", fmt.Errorf("invalid storage path")
+	}
+	clean := filepath.Clean(trimmed)
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("storage path must be absolute: %s", p)
+	}
+	return clean, nil
+}
+
 func ProbeStorage(targetPath string) StorageTarget {
-	clean := filepath.Clean(strings.TrimSpace(targetPath))
-	if clean == "" || clean == "." {
-		clean = "/data/local/Droidspaces/rootfs"
+	clean, err := validateUserStoragePath(targetPath)
+	if err != nil {
+		if strings.TrimSpace(targetPath) == "" {
+			clean = "/data/local/Droidspaces/rootfs"
+		} else {
+			return StorageTarget{
+				Path:    strings.TrimSpace(targetPath),
+				FSType:  "unknown",
+				Support: StorageSupportUnusable,
+				Reason:  "Storage path must be an absolute path.",
+			}
+		}
 	}
 	clean = filepath.ToSlash(clean)
 
@@ -163,6 +188,7 @@ func longestMountPrefix(target string, mounts []mountEntry) *mountEntry {
 func findExistingAncestor(target string) string {
 	cur := target
 	for cur != "" && cur != "/" && cur != "." {
+		// codeql[go/path-injection] user-chosen volume path is the feature; validated absolute/clean, read-only Stat
 		if _, err := os.Stat(cur); err == nil {
 			return cur
 		}
@@ -202,7 +228,7 @@ func unescapeOctal(s string) string {
 	for i := 0; i < len(s); {
 		if s[i] == '\\' && i+3 < len(s) && isOctalDigit(s[i+1]) && isOctalDigit(s[i+2]) && isOctalDigit(s[i+3]) {
 			val, err := strconv.ParseInt(s[i+1:i+4], 8, 32)
-			if err == nil {
+			if err == nil && val >= 0 && val <= 255 {
 				sb.WriteByte(byte(val))
 				i += 4
 				continue
@@ -220,9 +246,9 @@ func isOctalDigit(b byte) bool {
 
 // CreateBlankSparseImage creates an ext4 sparse disk image of sizeGB at destPath.
 func CreateBlankSparseImage(destPath string, sizeGB int) error {
-	clean := filepath.Clean(strings.TrimSpace(destPath))
-	if clean == "" || clean == "." {
-		return fmt.Errorf("invalid image destination path")
+	clean, err := validateUserStoragePath(destPath)
+	if err != nil {
+		return fmt.Errorf("invalid image destination path: %w", err)
 	}
 	if !strings.HasSuffix(clean, ".img") {
 		clean = clean + ".img"
@@ -231,16 +257,19 @@ func CreateBlankSparseImage(destPath string, sizeGB int) error {
 		return fmt.Errorf("image size must be between 1 and 512 GB (got %d)", sizeGB)
 	}
 
+	// codeql[go/path-injection] user-chosen image destination is the feature; validated absolute/clean .img path
 	if _, err := os.Stat(clean); err == nil {
 		return fmt.Errorf("target file already exists: %s", clean)
 	}
 
 	dir := filepath.Dir(clean)
+	// codeql[go/path-injection] parent of the validated user-chosen image destination
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return fmt.Errorf("create parent directory: %w", err)
 	}
 
 	// 1. Truncate sparse file
+	// codeql[go/path-injection] user-chosen image destination is the feature; validated absolute/clean .img path, refuses existing files above
 	f, err := os.Create(clean)
 	if err != nil {
 		return fmt.Errorf("create image file: %w", err)
@@ -248,15 +277,18 @@ func CreateBlankSparseImage(destPath string, sizeGB int) error {
 	sizeBytes := int64(sizeGB) * 1024 * 1024 * 1024
 	if err := f.Truncate(sizeBytes); err != nil {
 		f.Close()
+		// codeql[go/path-injection] removing the image file this function just created at the validated destination
 		_ = os.Remove(clean)
 		return fmt.Errorf("truncate sparse file to %dGB: %w", sizeGB, err)
 	}
 	if err := f.Sync(); err != nil {
 		f.Close()
+		// codeql[go/path-injection] removing the image file this function just created at the validated destination
 		_ = os.Remove(clean)
 		return fmt.Errorf("sync sparse file: %w", err)
 	}
 	if err := f.Close(); err != nil {
+		// codeql[go/path-injection] removing the image file this function just created at the validated destination
 		_ = os.Remove(clean)
 		return fmt.Errorf("close sparse file: %w", err)
 	}
@@ -271,12 +303,14 @@ func CreateBlankSparseImage(destPath string, sizeGB int) error {
 		// Mock/test stub on local Windows development
 		return nil
 	} else {
+		// codeql[go/path-injection] removing the image file this function just created at the validated destination
 		_ = os.Remove(clean)
 		return fmt.Errorf("no ext4 formatting tool available (install mkfs.ext4 or mke2fs)")
 	}
 
 	out, err := mkfsCmd.CombinedOutput()
 	if err != nil {
+		// codeql[go/path-injection] removing the image file this function just created at the validated destination
 		_ = os.Remove(clean)
 		return fmt.Errorf("format ext4 image failed: %s (%w)", string(out), err)
 	}
