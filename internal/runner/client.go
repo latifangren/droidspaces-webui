@@ -390,9 +390,17 @@ func (c *Client) pruneStalePID(name string) {
 // config that exists but cannot be read, which must fail the start instead
 // of being mistaken for a brand-new container.
 func readExistingConfig(name string) (map[string]string, error) {
+	if err := validateStartName(name); err != nil {
+		return nil, err
+	}
 	exists := false
 	for _, cdir := range config.GetContainersDirs() {
-		if _, err := os.Stat(filepath.Join(cdir, name, "container.config")); err == nil {
+		cdir = filepath.Clean(cdir)
+		cfgPath := filepath.Join(cdir, name, "container.config")
+		if !strings.HasPrefix(cfgPath, cdir+string(filepath.Separator)) {
+			continue
+		}
+		if _, err := os.Stat(cfgPath); err == nil {
 			exists = true
 			break
 		}
