@@ -9,13 +9,19 @@
 package rootfsarchive
 
 import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ErrJailUnavailable means the jailed extractor cannot be set up.
@@ -47,18 +53,19 @@ func BusyBoxPath() string {
 			return c
 		}
 	}
-	if p, err := exec.LookPath("busybox"); err == nil {
-		return p
-	}
+	// No PATH fallback: a BusyBox found through the daemon's PATH is not
+	// the bundled one, and running it as root would weaken fail-closed.
+	// Host development sets DSWEB_BUSYBOX explicitly.
 	return ""
 }
 
+// Only absolute bundle locations on device. Relative cwd fallbacks
+// (deploy/magisk, .) would let a planted script in the daemon's working
+// directory run as root; host development sets DSWEB_SCRIPT_DIR.
 var scriptDirs = []string{
 	"/data/local/Droidspaces/bin",
 	"/data/adb/modules/droidspaces",
 	"/data/adb/modules/droidspaces/bin",
-	"deploy/magisk",
-	".",
 }
 
 // ScriptPath finds a bundled upstream helper script by name, or "".
@@ -141,7 +148,22 @@ func Extract(archivePath, destDir, kind string) error {
 	if err != nil {
 		return err
 	}
+	// The magic bytes decide the decompressor, not the file name: a plain
+	// .tar backup must not be fed to zcat because of its extension, and a
+	// misnamed archive must still unpack as what it actually is.
+	if detected, derr := detectKind(archivePath); derr == nil && detected != "" {
+		if f, ferr := tarFlag(detected); ferr == nil {
+			flag = f
+			kind = detected
+		}
+	}
+	if err := checkFreeSpace(archivePath, destDir); err != nil {
+		return err
+	}
 	if err := validate(archivePath, bb); err != nil {
+		return err
+	}
+	if err := rejectHeaderHardlinks(archivePath, kind, bb); err != nil {
 		return err
 	}
 
@@ -157,9 +179,9 @@ func Extract(archivePath, destDir, kind string) error {
 		"--exclude=container.env", "--exclude=./container.env")
 	cmd.Stdin = f
 	cmd.Env = append(os.Environ(), "BUSYBOX_PATH="+bb)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runCapped(cmd, extractTimeout); err != nil {
 		return fmt.Errorf("jailed extraction failed: %w (output: %s)",
-			err, strings.TrimSpace(string(out)))
+			err, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -210,8 +232,8 @@ func validate(archivePath, bb string) error {
 	}
 	cmd := exec.Command(shellPath(), script, archivePath)
 	cmd.Env = append(os.Environ(), "BUSYBOX_PATH="+bb)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		reason := strings.TrimSpace(string(out))
+	if out, err := runCapped(cmd, validateTimeout); err != nil {
+		reason := strings.TrimSpace(out)
 		if reason == "" {
 			reason = "archive does not look like a Linux rootfs"
 		}
@@ -243,9 +265,9 @@ func ApplyPostExtractFixes(destDir string) error {
 	cmd := exec.Command(shellPath(), jail, destDir, "ash", "-c", string(text),
 		"fixes", "/", machineID())
 	cmd.Env = append(os.Environ(), "BUSYBOX_PATH="+bb)
-	if out, err := cmd.CombinedOutput(); err != nil {
+	if out, err := runCapped(cmd, fixesTimeout); err != nil {
 		return fmt.Errorf("post-extract fixes failed: %w (output: %s)",
-			err, strings.TrimSpace(string(out)))
+			err, strings.TrimSpace(out))
 	}
 	return nil
 }
@@ -265,4 +287,251 @@ func machineID() string {
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// Timeouts bound every bundled-script run: a hung tar must not lock a
+// download job or a restore request forever. Output is capped so a
+// chatty or hostile archive cannot grow daemon memory without bound.
+var (
+	validateTimeout = 10 * time.Minute
+	extractTimeout  = 30 * time.Minute
+	fixesTimeout    = 5 * time.Minute
+)
+
+const maxCommandOutput = 64 * 1024
+
+type cappedBuffer struct{ buf bytes.Buffer }
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if room := maxCommandOutput - c.buf.Len(); room > 0 {
+		if len(p) > room {
+			c.buf.Write(p[:room])
+		} else {
+			c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func runCapped(cmd *exec.Cmd, timeout time.Duration) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd2 := exec.CommandContext(ctx, cmd.Path, cmd.Args[1:]...)
+	cmd2.Stdin = cmd.Stdin
+	cmd2.Env = cmd.Env
+	cmd2.Dir = cmd.Dir
+	out := &cappedBuffer{}
+	cmd2.Stdout = out
+	cmd2.Stderr = out
+	err := cmd2.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return out.buf.String(), fmt.Errorf("timed out after %s", timeout)
+	}
+	return out.buf.String(), err
+}
+
+// detectKind identifies the archive format from its magic bytes: gzip,
+// xz, or a plain tar (ustar marker at offset 257, or an all-zero first
+// block for an empty archive). Returns "" when unknown.
+func detectKind(archivePath string) (string, error) {
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+	switch {
+	case n >= 2 && head[0] == 0x1f && head[1] == 0x8b:
+		return "tar.gz", nil
+	case n >= 6 && bytes.Equal(head[:6], []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}):
+		return "tar.xz", nil
+	case n >= 265 && string(head[257:262]) == "ustar":
+		return "tar", nil
+	case n == 512 && bytes.Equal(head, make([]byte, 512)):
+		return "tar", nil
+	}
+	return "", nil
+}
+
+// checkFreeSpace refuses extraction when the destination filesystem has
+// less free space than the (compressed) archive size. That is a floor,
+// not a guarantee against decompression bombs, but it catches the
+// common "storage already full" case before tar starts writing. Where
+// free space cannot be determined portably, extraction proceeds.
+func checkFreeSpace(archivePath, destDir string) error {
+	info, err := os.Stat(archivePath)
+	if err != nil {
+		return nil
+	}
+	free, ok := freeSpaceBytes(destDir)
+	if !ok {
+		return nil
+	}
+	if free < uint64(info.Size()) {
+		return fmt.Errorf("not enough free space to extract: archive is %d bytes, only %d free at %s",
+			info.Size(), free, destDir)
+	}
+	return nil
+}
+
+// rejectHeaderHardlinks scans the member list for hardlinks whose target
+// is an excluded host header member. Name-based --exclude alone would
+// let an alias member (etc/alias -> container.env) smuggle the header
+// contents, secrets included, into the guest.
+func rejectHeaderHardlinks(archivePath, kind, bb string) error {
+	flag, err := tarFlag(kind)
+	if err != nil {
+		return err
+	}
+	listFlag := strings.Replace(flag, "x", "tv", 1)
+	f, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), validateTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bb, "tar", listFlag, "-")
+	cmd.Stdin = f
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	var alias string
+	for scanner.Scan() {
+		line := scanner.Text()
+		idx := strings.LastIndex(line, " link to ")
+		if idx < 0 {
+			continue
+		}
+		target := strings.TrimSpace(line[idx+len(" link to "):])
+		target = strings.TrimPrefix(target, "./")
+		if target == "container.config" || target == "container.env" {
+			alias = line
+			break
+		}
+	}
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if alias != "" {
+		return fmt.Errorf("archive contains a hardlink alias to a host header member, refusing to extract: %s",
+			strings.TrimSpace(alias))
+	}
+	return nil
+}
+
+// headerConfigAllowlist is the set of container.config keys a restore may
+// inherit from a backup archive. Identity and host-specific keys (name,
+// hostname, rootfs_path, uuid, static_nat_ip, env_file, run_at_boot) are
+// deliberately absent: the restored container gets fresh ones, and
+// container.env (secrets) is never inherited at all.
+var headerConfigAllowlist = map[string]bool{
+	"unprivileged": true, "net_mode": true, "net": true,
+	"gateway": true, "gateway_container": true, "gateway_net": true,
+	"gateway_iface": true, "gateway_bridge": true, "upstream": true,
+	"dns": true, "dns_servers": true, "disable_ipv6": true,
+	"port": true, "ports": true, "port_forwards": true,
+	"binds": true, "bind_mounts": true,
+	"memory_limit": true, "cpus": true, "cpu_quota": true,
+	"cpu_period": true, "cpuset_cpus": true, "pids_limit": true,
+	"custom_init": true, "privileged": true,
+	"enable_hw_access": true, "enable_android_storage": true,
+	"enable_gpu_mode": true, "enable_termux_x11": true,
+	"enable_anland": true, "enable_virgl": true,
+	"enable_pulseaudio": true, "enable_x11": true,
+	"allow_sandboxing": true, "allow_swap": true, "allow_userns": true,
+	"force_cgroupv1": true, "selinux_permissive": true,
+	"volatile_mode": true, "macvlan_mode": true, "macvlan_parent": true,
+}
+
+// ReadHeaderConfig reads the container.config header member of a backup
+// archive without extracting anything, returning only allowlisted keys.
+// A missing header returns an empty map and no error. The member is
+// size-capped and values with control characters are dropped.
+func ReadHeaderConfig(archivePath, kind string) (map[string]string, error) {
+	archivePath, err := cleanArchivePath(archivePath)
+	if err != nil {
+		return nil, err
+	}
+	if detected, derr := detectKind(archivePath); derr == nil && detected != "" {
+		kind = detected
+	}
+	bb := BusyBoxPath()
+	if bb == "" {
+		return nil, fmt.Errorf("%w: busybox not found", ErrJailUnavailable)
+	}
+	var decomp string
+	switch strings.ToLower(kind) {
+	case "tar.gz", "tgz", "gz":
+		decomp = "zcat"
+	case "tar.xz", "txz", "xz":
+		decomp = "xzcat"
+	default:
+		decomp = "cat"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), validateTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bb, decomp, archivePath)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+
+	tr := tar.NewReader(stdout)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return map[string]string{}, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("reading backup header: %w", err)
+		}
+		name := strings.TrimPrefix(hdr.Name, "./")
+		if name != "container.config" || hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if hdr.Size > 64*1024 {
+			return nil, fmt.Errorf("backup container.config header too large (%d bytes)", hdr.Size)
+		}
+		data, err := io.ReadAll(io.LimitReader(tr, 64*1024))
+		if err != nil {
+			return nil, err
+		}
+		return parseHeaderConfig(string(data)), nil
+	}
+}
+
+func parseHeaderConfig(text string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if !headerConfigAllowlist[key] || len(value) > 4096 {
+			continue
+		}
+		if strings.ContainsAny(value, "\x00\r\n") {
+			continue
+		}
+		out[key] = value
+	}
+	return out
 }

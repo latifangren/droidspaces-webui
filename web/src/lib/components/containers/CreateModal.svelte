@@ -17,6 +17,7 @@
     Plus,
     AlertTriangle,
   } from 'lucide-svelte';
+  import { validateCpusetCpus, validatePortForwards } from '../../validation';
 
   export let show: boolean = false;
   export let templates: any[] = [];
@@ -219,6 +220,18 @@
       gateway = prefill.gateway;
       gatewaySelect = prefill.gateway;
     }
+  }
+
+  // An unprivileged container cannot have these; coerce reactively so
+  // prefill and later re-checking a toggle cannot resurrect them.
+  $: if (unprivileged) {
+    androidStorage = false;
+    hwAccess = false;
+    if (net === 'host') net = 'nat';
+  }
+  // No user namespace in the kernel: unprivileged cannot work at all.
+  $: if (kernelCapabilities && kernelCapabilities.user_ns === 0 && unprivileged) {
+    unprivileged = false;
   }
 
   $: isNameColliding = Boolean(
@@ -445,6 +458,18 @@
     }
     if (!rootfs.trim() && !rootfsImg.trim()) {
       alert('RootFS path or RootFS Image path is required');
+      return;
+    }
+    const cpusetError = validateCpusetCpus(cpusetCpus);
+    if (cpusetError) {
+      alert(cpusetError);
+      return;
+    }
+    const portError = validatePortForwards(
+      ports ? ports.split(',').map((p) => p.trim()).filter(Boolean) : []
+    );
+    if (portError) {
+      alert(portError);
       return;
     }
     if (net === 'gateway' && (!gateway || !gateway.trim())) {
@@ -930,10 +955,13 @@
               bind:value={cpuSliderIndex}
               class="w-full accent-primary cursor-pointer"
             />
+            <label for="create-cpuset" class="label-brutal">Pin to cores (--cpuset-cpus)</label>
             <input
+              id="create-cpuset"
               type="text"
               bind:value={cpusetCpus}
-              placeholder="Pin to cores (--cpuset-cpus), e.g. 0-3,6"
+              placeholder="e.g. 0-3,6"
+              aria-label="Pin to cores (--cpuset-cpus)"
               class="input-brutal w-full font-mono text-xs"
             />
           </div>
@@ -964,11 +992,11 @@
             {/if}
           </label>
 
-          <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line cursor-pointer col-span-1 sm:col-span-2">
+          <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line col-span-1 sm:col-span-2 {kernelCapabilities && kernelCapabilities.user_ns === 0 ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}">
             <input
               type="checkbox"
               bind:checked={unprivileged}
-              on:change={() => { if (unprivileged) { androidStorage = false; hwAccess = false; if (net === 'host') net = 'nat'; } }}
+              disabled={kernelCapabilities && kernelCapabilities.user_ns === 0}
               class="w-4 h-4 accent-primary cursor-pointer"
             />
             <div>
@@ -995,11 +1023,11 @@
             </div>
           </label>
 
-          <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line cursor-pointer">
-            <input type="checkbox" bind:checked={androidStorage} class="w-4 h-4 accent-primary cursor-pointer" />
+          <label class="flex items-center gap-2.5 p-3 bg-panel rounded-lg border-2 border-line {unprivileged ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}">
+            <input type="checkbox" bind:checked={androidStorage} disabled={unprivileged} class="w-4 h-4 accent-primary cursor-pointer" />
             <div>
               <span class="text-xs font-black uppercase text-ink">Mount /sdcard</span>
-              <span class="text-[10px] text-muted block">Share phone storage inside container</span>
+              <span class="text-[10px] text-muted block">Share phone storage inside container{unprivileged ? ' — unavailable for unprivileged' : ''}</span>
             </div>
           </label>
 
@@ -1050,7 +1078,7 @@
               <label class="label-brutal">Network Mode</label>
               <select bind:value={net} class="input-brutal w-full">
                 <option value="nat">NAT (Isolated Virtual IP)</option>
-                <option value="host">Host (Direct Android Network)</option>
+                <option value="host" disabled={unprivileged}>Host (Direct Android Network){unprivileged ? ' — unavailable for unprivileged' : ''}</option>
                 <option value="none">None (Air-gapped)</option>
                 <option value="gateway">Gateway (Router mode)</option>
                 <option value="macvlan">Macvlan {kernelCapabilities && kernelCapabilities.macvlan === 0 ? '(⚠️ No kernel support)' : '(Physical LAN)'}</option>

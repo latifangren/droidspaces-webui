@@ -193,26 +193,35 @@
     confirmShow = true;
   }
 
+  let isStoppingAll = false;
+
   async function stopAllContainers() {
+    if (isStoppingAll) return;
     const running = containersData?.running?.length || 0;
     confirmTitle = 'Stop All Containers';
     confirmMessage = `Stop all ${running} running container(s) at once?`;
     confirmButtonText = 'Stop All';
     confirmDestructive = false;
     confirmAction = async () => {
+      if (isStoppingAll) return;
       confirmShow = false;
+      isStoppingAll = true;
       toast.info('Stopping all containers...');
       try {
         const res = await fetch('/api/containers/stop-all', { method: 'POST' });
         const json = await res.json();
         if (json.success) {
           toast.success('All containers stopped.');
-          onRefresh();
         } else {
           toast.error(json.error || 'Failed to stop all containers');
         }
       } catch (e: any) {
         toast.error('Error: ' + e.message);
+      } finally {
+        isStoppingAll = false;
+        // Refresh on partial failure too: some containers may have
+        // stopped even when the overall call reported an error.
+        onRefresh();
       }
     };
     confirmShow = true;
@@ -444,12 +453,13 @@
       <!-- Stop All Button -->
       <button
         on:click={stopAllContainers}
-        disabled={!containersData?.running?.length}
+        disabled={!containersData?.running?.length || isStoppingAll}
         class="btn-brutal flex items-center gap-1.5 disabled:opacity-40"
         title="Stop every running container (stop --all)"
+        aria-label="Stop all running containers"
       >
         <Square size={15} class="text-red-500" />
-        <span class="hidden md:inline">Stop All</span>
+        <span class="hidden md:inline">{isStoppingAll ? 'Stopping...' : 'Stop All'}</span>
       </button>
 
       <!-- Boot Order Button -->

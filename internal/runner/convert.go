@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,40 +18,69 @@ import (
 // StopAll stops every running container at once (upstream `stop --all`,
 // v7.6.0). It succeeds when every container stopped or none was running.
 func (c *Client) StopAll() error {
-	_, err := c.run("stop", "--all")
+	// Claim every container's lifecycle slot: stop --all must not race a
+	// convert/start/delete already in flight, and vice versa.
+	unlock, err := c.tryLockContainer("*", "stop-all")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	// Upstream stop --all gives up after ~35s; the default 30s runner
+	// timeout would kill it first and report a false failure.
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	_, err = c.runContext(ctx, "stop", "--all")
 	return err
 }
 
 var cpusetRegex = regexp.MustCompile(`^\d+(-\d+)?(,\d+(-\d+)?)*$`)
 
-// ValidateCpusetCPUs checks a --cpuset-cpus list such as "0-3,6".
-// Empty means no pin and is valid.
-func ValidateCpusetCPUs(s string) error {
+// maxCpusetCPU bounds --cpuset-cpus values; no Android device comes close,
+// and the bound rejects overflowed numbers instead of passing them on.
+const maxCpusetCPU = 1023
+
+// NormalizeCpusetCPUs trims and validates a --cpuset-cpus list such as
+// "0-3,6", returning the clean value callers must use. Empty means no pin.
+func NormalizeCpusetCPUs(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil
+		return "", nil
 	}
 	if !cpusetRegex.MatchString(s) {
-		return fmt.Errorf("invalid cpuset_cpus %q: use CPU numbers and ranges such as 0-3,6", s)
+		return "", fmt.Errorf("invalid cpuset_cpus %q: use CPU numbers and ranges such as 0-3,6", s)
 	}
 	for _, part := range strings.Split(s, ",") {
-		if lo, hi, ok := strings.Cut(part, "-"); ok {
-			loN, _ := strconv.Atoi(lo)
-			hiN, _ := strconv.Atoi(hi)
+		lo, hi, isRange := strings.Cut(part, "-")
+		loN, err := strconv.Atoi(lo)
+		if err != nil || loN > maxCpusetCPU {
+			return "", fmt.Errorf("invalid cpuset_cpus %q: CPU %s out of range", s, lo)
+		}
+		if isRange {
+			hiN, err := strconv.Atoi(hi)
+			if err != nil || hiN > maxCpusetCPU {
+				return "", fmt.Errorf("invalid cpuset_cpus %q: CPU %s out of range", s, hi)
+			}
 			if loN > hiN {
-				return fmt.Errorf("invalid cpuset_cpus %q: range %s starts after it ends", s, part)
+				return "", fmt.Errorf("invalid cpuset_cpus %q: range %s starts after it ends", s, part)
 			}
 		}
 	}
-	return nil
+	return s, nil
+}
+
+// ValidateCpusetCPUs checks a --cpuset-cpus list such as "0-3,6".
+func ValidateCpusetCPUs(s string) error {
+	_, err := NormalizeCpusetCPUs(s)
+	return err
 }
 
 var portForwardRegex = regexp.MustCompile(`^(\d+(-\d+)?)(:(\d+(-\d+)?))?(/(tcp|udp|tcp6|udp6))?$`)
 
-// ValidatePortForwards checks --port entries, including the IPv6 forms
-// tcp6/udp6 added upstream in v7.3.0. Ranges must span the same count on
-// both sides when both are given.
-func ValidatePortForwards(ports []string) error {
+// NormalizePortForwards trims, drops empties, and validates --port
+// entries, including the IPv6 forms tcp6/udp6 added upstream in v7.3.0.
+// Ranges must span the same count on both sides when both are given.
+func NormalizePortForwards(ports []string) ([]string, error) {
+	var cleaned []string
 	for _, p := range ports {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -58,33 +88,36 @@ func ValidatePortForwards(ports []string) error {
 		}
 		m := portForwardRegex.FindStringSubmatch(p)
 		if m == nil {
-			return fmt.Errorf("invalid port forward %q: use HOST[:CONTAINER][/tcp|udp|tcp6|udp6]", p)
+			return nil, fmt.Errorf("invalid port forward %q: use HOST[:CONTAINER][/tcp|udp|tcp6|udp6]", p)
 		}
 		for _, side := range []string{m[1], m[4]} {
 			if side == "" {
 				continue
 			}
 			lo, hi, isRange := strings.Cut(side, "-")
-			loN, _ := strconv.Atoi(lo)
-			if loN < 1 || loN > 65535 {
-				return fmt.Errorf("invalid port forward %q: port out of range", p)
+			loN, err := strconv.Atoi(lo)
+			if err != nil || loN < 1 || loN > 65535 {
+				return nil, fmt.Errorf("invalid port forward %q: port out of range", p)
 			}
 			if isRange {
-				hiN, _ := strconv.Atoi(hi)
-				if hiN < loN || hiN > 65535 {
-					return fmt.Errorf("invalid port forward %q: bad port range", p)
+				hiN, err := strconv.Atoi(hi)
+				if err != nil || hiN < loN || hiN > 65535 {
+					return nil, fmt.Errorf("invalid port forward %q: bad port range", p)
 				}
 			}
 		}
-		if m[4] != "" {
-			hostSpan := portSpan(m[1])
-			guestSpan := portSpan(m[4])
-			if hostSpan != guestSpan {
-				return fmt.Errorf("invalid port forward %q: host and container ranges differ in size", p)
-			}
+		if m[4] != "" && portSpan(m[1]) != portSpan(m[4]) {
+			return nil, fmt.Errorf("invalid port forward %q: host and container ranges differ in size", p)
 		}
+		cleaned = append(cleaned, p)
 	}
-	return nil
+	return cleaned, nil
+}
+
+// ValidatePortForwards checks --port entries; see NormalizePortForwards.
+func ValidatePortForwards(ports []string) error {
+	_, err := NormalizePortForwards(ports)
+	return err
 }
 
 func portSpan(side string) int {
@@ -95,6 +128,62 @@ func portSpan(side string) int {
 	loN, _ := strconv.Atoi(lo)
 	hiN, _ := strconv.Atoi(hi)
 	return hiN - loN + 1
+}
+
+// NormalizeBinds trims, drops empties, and validates bind mounts of the
+// form SRC:DEST[:ro|:rw][:owner[=UID]]. Upstream v7.6.0 refuses to start
+// on an unknown bind option, so a typo is rejected here instead of at the
+// next start. Paths may not contain the config separators , ; or newline.
+func NormalizeBinds(binds []string) ([]string, error) {
+	var cleaned []string
+	for _, b := range binds {
+		b = strings.TrimSpace(b)
+		if b == "" {
+			continue
+		}
+		if strings.ContainsAny(b, ",;\n\r") {
+			return nil, fmt.Errorf("invalid bind mount %q: paths may not contain , ; or newline", b)
+		}
+		parts := strings.Split(b, ":")
+		if len(parts) < 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return nil, fmt.Errorf("invalid bind mount %q: use /host:/container[:ro][:owner]", b)
+		}
+		seen := map[string]bool{}
+		for _, opt := range parts[2:] {
+			opt = strings.TrimSpace(opt)
+			switch {
+			case opt == "ro" || opt == "rw":
+				if seen["mode"] {
+					return nil, fmt.Errorf("invalid bind mount %q: conflicting ro/rw options", b)
+				}
+				seen["mode"] = true
+			case opt == "owner":
+				if seen["owner"] {
+					return nil, fmt.Errorf("invalid bind mount %q: duplicate owner option", b)
+				}
+				seen["owner"] = true
+			case strings.HasPrefix(opt, "owner="):
+				if seen["owner"] {
+					return nil, fmt.Errorf("invalid bind mount %q: duplicate owner option", b)
+				}
+				seen["owner"] = true
+				uid, err := strconv.Atoi(strings.TrimPrefix(opt, "owner="))
+				if err != nil || uid < 0 || uid > 65535 {
+					return nil, fmt.Errorf("invalid bind mount %q: owner UID must be 0-65535", b)
+				}
+			default:
+				return nil, fmt.Errorf("invalid bind mount %q: unknown option %q (use ro, rw, owner, owner=UID)", b, opt)
+			}
+		}
+		cleaned = append(cleaned, b)
+	}
+	return cleaned, nil
+}
+
+// ValidateBinds checks bind mounts; see NormalizeBinds.
+func ValidateBinds(binds []string) error {
+	_, err := NormalizeBinds(binds)
+	return err
 }
 
 // rootfsPathRegex is the character set a container rootfs path may use.
@@ -181,6 +270,32 @@ func checkConvertible(rootfs string) error {
 	}
 }
 
+// convertMarkerPath is the half-finished-conversion marker for a container.
+func convertMarkerPath(name string) string {
+	return filepath.Join(findContainerDir(name), ".ds-convert")
+}
+
+// convertPending reports whether a conversion marker is present.
+func convertPending(name string) bool {
+	_, err := os.Stat(convertMarkerPath(name))
+	return err == nil
+}
+
+// preflightConvert checks, before anything is stopped, that the rootfs and
+// the bundled convert script are actually there.
+func preflightConvert(rootfs string) error {
+	if _, err := validateRootfsPath(rootfs); err != nil {
+		return err
+	}
+	if _, err := os.Stat(rootfs); err != nil {
+		return fmt.Errorf("rootfs %s not found; nothing was changed", rootfs)
+	}
+	if rootfsarchive.ScriptPath("convert_rootfs.sh") == "" {
+		return fmt.Errorf("convert_rootfs.sh not found; reinstall the module bundle; nothing was changed")
+	}
+	return nil
+}
+
 // ConvertContainer converts an installed container between privileged and
 // unprivileged, mirroring upstream's ContainerConverter ordering:
 //
@@ -191,11 +306,19 @@ func checkConvertible(rootfs string) error {
 // The backend refuses a shifted rootfs without the key and an unshifted
 // one with it, so whatever stops in between leaves a container that does
 // not start, never one running a rootfs on the wrong side. A failed shift
-// is rolled back the other way when possible.
+// is rolled back the other way when possible. Converting to the side the
+// container is already on is a no-op unless a marker shows a half-finished
+// conversion, which this call then finishes.
 func (c *Client) ConvertContainer(name string, toUnprivileged bool) (string, error) {
 	if !safeContainerNameRegex.MatchString(name) {
 		return "", fmt.Errorf("invalid container name: %s", name)
 	}
+	unlock, err := c.tryLockContainer(name, "convert")
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
 	cfg, err := config.ReadContainerConfig(name)
 	if err != nil {
 		return "", fmt.Errorf("container not found: %w", err)
@@ -204,30 +327,46 @@ func (c *Client) ConvertContainer(name string, toUnprivileged bool) (string, err
 	if rootfs == "" {
 		return "", fmt.Errorf("container %s has no rootfs_path in its config", name)
 	}
-	if isTruthy(cfg["unprivileged"]) == toUnprivileged {
-		// Still allow the call: it is also how a half-finished conversion
-		// is finished, because the shift is idempotent.
+	marker := convertMarkerPath(name)
+	if isTruthy(cfg["unprivileged"]) == toUnprivileged && !convertPending(name) {
+		side := "privileged"
+		if toUnprivileged {
+			side = "unprivileged"
+		}
+		return fmt.Sprintf("Container %s is already %s; nothing to do.\n", name, side), nil
+	}
+	if err := preflightConvert(rootfs); err != nil {
+		return "", err
 	}
 
 	var log strings.Builder
-	if c.IsRunning(name) {
+	stopped := false
+	running, err := c.IsRunningE(name)
+	if err != nil {
+		return log.String(), fmt.Errorf("could not tell whether container is running, nothing was changed: %w", err)
+	}
+	if running {
 		log.WriteString("Stopping the container...\n")
-		if err := c.Stop(name); err != nil {
+		if err := c.stopInternal(name); err != nil {
 			return log.String(), fmt.Errorf("could not stop container, nothing was changed: %w", err)
 		}
+		stopped = true
 		time.Sleep(1 * time.Second)
 	}
+	stoppedNote := ""
+	if stopped {
+		stoppedNote = "; the container is now stopped"
+	}
 	if err := checkConvertible(rootfs); err != nil {
-		return log.String(), err
+		return log.String(), fmt.Errorf("%w%s", err, stoppedNote)
 	}
 
-	marker := filepath.Join(findContainerDir(name), ".ds-convert")
 	direction := "down"
 	if toUnprivileged {
 		direction = "up"
 	}
 	if err := os.WriteFile(marker, []byte(direction+"\n"), 0644); err != nil {
-		return log.String(), fmt.Errorf("could not write conversion marker, nothing was changed: %w", err)
+		return log.String(), fmt.Errorf("could not write conversion marker, nothing was changed%s: %w", stoppedNote, err)
 	}
 
 	writeKey := func(unprivileged bool) error {
@@ -254,7 +393,7 @@ func (c *Client) ConvertContainer(name string, toUnprivileged bool) (string, err
 	if !toUnprivileged {
 		if err := writeKey(false); err != nil {
 			_ = os.Remove(marker)
-			return log.String(), fmt.Errorf("could not update container.config, nothing was changed: %w", err)
+			return log.String(), fmt.Errorf("could not update container.config, nothing was changed%s: %w", stoppedNote, err)
 		}
 	}
 
@@ -270,7 +409,7 @@ func (c *Client) ConvertContainer(name string, toUnprivileged bool) (string, err
 		}
 		if restored {
 			_ = os.Remove(marker)
-			return log.String(), fmt.Errorf("%v; the container is as it was and starts as before", shiftErr)
+			return log.String(), fmt.Errorf("%v; the container is as it was and starts as before%s", shiftErr, stoppedNote)
 		}
 		return log.String(), fmt.Errorf("%v; the container stays stopped and will not start like this, convert once more to finish it", shiftErr)
 	}

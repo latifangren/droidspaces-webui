@@ -13,17 +13,28 @@ import (
 )
 
 // IsRunning reports whether container with name is currently running.
+// A failed probe reads as stopped; callers that must not guess (convert)
+// use IsRunningE instead.
 func (c *Client) IsRunning(name string) bool {
+	running, _ := c.IsRunningE(name)
+	return running
+}
+
+// IsRunningE is IsRunning with the probe error surfaced.
+func (c *Client) IsRunningE(name string) (bool, error) {
 	show, err := c.Show()
-	if err != nil || show == nil {
-		return false
+	if err != nil {
+		return false, err
+	}
+	if show == nil {
+		return false, fmt.Errorf("empty show result")
 	}
 	for _, r := range show.Running {
 		if r.Name == name {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // GetContainerConfigDetails reads and parses container.config into a structured model.
@@ -146,6 +157,7 @@ func (c *Client) GetContainerConfigDetails(name string) (*model.ContainerConfigD
 	details.PIDsLimit = cfg["pids_limit"]
 	details.Privileged = cfg["privileged"]
 	details.Unprivileged = isTruthy(cfg["unprivileged"])
+	details.ConvertPending = convertPending(name)
 	details.CpusetCPUs = cfg["cpuset_cpus"]
 
 	// Custom Binds
@@ -193,20 +205,49 @@ func (c *Client) GetContainerConfigDetails(name string) (*model.ContainerConfigD
 
 // UpdateContainerConfig writes updated configuration options to container.config.
 func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigRequest) error {
-	if err := ValidateCpusetCPUs(req.CpusetCPUs); err != nil {
-		return err
-	}
-	if err := ValidatePortForwards(req.Port); err != nil {
-		return err
-	}
 	if !safeContainerNameRegex.MatchString(name) {
 		return fmt.Errorf("invalid container name: %s", name)
 	}
+	cpuset, err := NormalizeCpusetCPUs(req.CpusetCPUs)
+	if err != nil {
+		return err
+	}
+	req.CpusetCPUs = cpuset
+	ports, err := NormalizePortForwards(req.Port)
+	if err != nil {
+		return err
+	}
+	req.Port = ports
+	binds, err := NormalizeBinds(req.Binds)
+	if err != nil {
+		return err
+	}
+	req.Binds = binds
+
+	unlock, err := c.tryLockContainer(name, "update-config")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	// Ensure container exists
 	existing, err := config.ReadContainerConfig(name)
 	if err != nil {
 		return fmt.Errorf("container not found: %w", err)
+	}
+
+	// An unprivileged container cannot have these settings; coerce them
+	// off here exactly as create/convert do, instead of storing values
+	// the backend would silently drop (or resurrect after a convert back).
+	if isTruthy(existing["unprivileged"]) {
+		req.AndroidStorage = false
+		req.HWAccess = false
+		req.ForceCgroupV1 = false
+		if req.Net == "host" {
+			req.Net = "nat"
+		}
+		empty := ""
+		req.Privileged = &empty
 	}
 
 	updates := make(map[string]string)
@@ -236,15 +277,7 @@ func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigReques
 		updates["macvlan_mode"] = req.MacvlanMode
 	}
 
-	// Ports
-	var cleanedPorts []string
-	for _, p := range req.Port {
-		trimmed := strings.TrimSpace(p)
-		if trimmed != "" {
-			cleanedPorts = append(cleanedPorts, trimmed)
-		}
-	}
-	updates["port_forwards"] = strings.Join(cleanedPorts, ",")
+	updates["port_forwards"] = strings.Join(req.Port, ",")
 	updates["dns_servers"] = req.DNS
 
 	// Booleans
@@ -265,22 +298,20 @@ func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigReques
 	// Resources
 	updates["memory_limit"] = req.Memory
 	updates["cpus"] = req.CPUs
-	updates["pids_limit"] = req.PIDsLimit
-	updates["privileged"] = req.Privileged
+	// Pointer fields: only written when the caller actually sent them, so
+	// an edit that does not mention them cannot erase CLI-set values.
+	if req.PIDsLimit != nil {
+		updates["pids_limit"] = strings.TrimSpace(*req.PIDsLimit)
+	}
+	if req.Privileged != nil {
+		updates["privileged"] = strings.TrimSpace(*req.Privileged)
+	}
 	// unprivileged is deliberately not written here: it describes the
 	// rootfs owners, so only the convert flow may change it. Writing the
 	// key alone would leave a container the backend refuses to start.
 	updates["cpuset_cpus"] = req.CpusetCPUs
 
-	// Custom Binds
-	var cleanedBinds []string
-	for _, b := range req.Binds {
-		trimmed := strings.TrimSpace(b)
-		if trimmed != "" {
-			cleanedBinds = append(cleanedBinds, trimmed)
-		}
-	}
-	updates["bind_mounts"] = strings.Join(cleanedBinds, ",")
+	updates["bind_mounts"] = strings.Join(req.Binds, ",")
 
 	// Autostart
 	if req.RunAtBoot {
@@ -326,7 +357,7 @@ func (c *Client) UpdateContainerConfig(name string, req model.UpdateConfigReques
 
 	// Restart if requested and container is running
 	if req.RestartNow && c.IsRunning(name) {
-		if err := c.Restart(name); err != nil {
+		if err := c.restartInternal(name); err != nil {
 			return fmt.Errorf("config saved, but restart failed: %w", err)
 		}
 	}

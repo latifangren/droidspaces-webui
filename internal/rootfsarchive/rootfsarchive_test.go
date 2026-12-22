@@ -120,6 +120,9 @@ func TestExtractJailContainsHostileArchive(t *testing.T) {
 		{"../outside", "pwned\n", "", tar.TypeReg},
 		{filepath.Join(hostTarget, "absolute"), "pwned\n", "", tar.TypeReg},
 		{"etc/hostname", "guest\n", "", tar.TypeReg},
+		// Hardlink aliases to the excluded host headers.
+		{"etc/alias-config", "", "container.config", tar.TypeLink},
+		{"etc/alias-env", "", "container.env", tar.TypeLink},
 	})
 
 	// BusyBox tar may refuse the planted symlink outright once a file
@@ -134,6 +137,8 @@ func TestExtractJailContainsHostileArchive(t *testing.T) {
 		filepath.Join(base, "outside"),
 		filepath.Join(dest, "container.config"),
 		filepath.Join(dest, "container.env"),
+		filepath.Join(dest, "etc", "alias-config"),
+		filepath.Join(dest, "etc", "alias-env"),
 	} {
 		if _, err := os.Stat(p); !os.IsNotExist(err) {
 			t.Errorf("%s exists after jailed extraction (stat err=%v)", p, err)
@@ -197,5 +202,86 @@ func TestExtractRejectsNonRegularArchive(t *testing.T) {
 	}
 	if err := Extract(filepath.Join(dir, "missing.tar.gz"), filepath.Join(dir, "dest"), "tar.gz"); err == nil {
 		t.Error("Extract accepted a missing archive")
+	}
+}
+
+func TestDetectKindAndHeaderConfig(t *testing.T) {
+	dir := t.TempDir()
+	plain := filepath.Join(dir, "backup.tar")
+	f, err := os.Create(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	body := "name=old\nunprivileged=1\nbind_mounts=/sdcard:/dl:ro:owner\nenv_file=/secret\nrun_at_boot=1\nstatic_nat_ip=172.28.1.50\n"
+	_ = tw.WriteHeader(&tar.Header{Name: "container.config", Mode: 0644, Size: int64(len(body)), Typeflag: tar.TypeReg})
+	_, _ = tw.Write([]byte(body))
+	_ = tw.Close()
+	_ = f.Close()
+
+	if kind, err := detectKind(plain); err != nil || kind != "tar" {
+		t.Fatalf("detectKind(plain tar) = %q, %v", kind, err)
+	}
+	got := parseHeaderConfig(body)
+	if got["unprivileged"] != "1" || got["bind_mounts"] == "" {
+		t.Errorf("allowlisted keys missing: %v", got)
+	}
+	for _, banned := range []string{"name", "env_file", "run_at_boot", "static_nat_ip"} {
+		if _, ok := got[banned]; ok {
+			t.Errorf("header config inherited banned key %q", banned)
+		}
+	}
+}
+
+// TestExtractPlainTarWithRealScripts is the regression test for plain
+// .tar backups: the validator used to zcat everything that was not .xz.
+func TestExtractPlainTarWithRealScripts(t *testing.T) {
+	bb := os.Getenv("DSWEB_TEST_BUSYBOX")
+	if bb == "" || os.Geteuid() != 0 {
+		t.Skip("needs DSWEB_TEST_BUSYBOX and root")
+	}
+	scriptDir, err := filepath.Abs(filepath.Join("..", "..", "deploy", "magisk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DSWEB_BUSYBOX", bb)
+	t.Setenv("DSWEB_SCRIPT_DIR", scriptDir)
+
+	base := t.TempDir()
+	archive := filepath.Join(base, "backup.tar")
+	f, err := os.Create(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(f)
+	for _, e := range []struct{ name, body string }{
+		{"bin/", ""}, {"sbin/", ""}, {"etc/", ""}, {"usr/", ""},
+		{"etc/hostname", "plain\n"},
+		{"container.config", "unprivileged=1\n"},
+	} {
+		hdr := &tar.Header{Name: e.name, Mode: 0755, Typeflag: tar.TypeDir}
+		if e.body != "" {
+			hdr.Mode, hdr.Typeflag, hdr.Size = 0644, tar.TypeReg, int64(len(e.body))
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if e.body != "" {
+			_, _ = tw.Write([]byte(e.body))
+		}
+	}
+	_ = tw.Close()
+	_ = f.Close()
+
+	dest := filepath.Join(base, "rootfs")
+	if err := Extract(archive, dest, "tar"); err != nil {
+		t.Fatalf("plain tar Extract: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "etc", "hostname")); err != nil || string(data) != "plain\n" {
+		t.Errorf("plain tar content mismatch: %q %v", data, err)
+	}
+	hdr, err := ReadHeaderConfig(archive, "tar")
+	if err != nil || hdr["unprivileged"] != "1" {
+		t.Errorf("ReadHeaderConfig = %v, %v", hdr, err)
 	}
 }

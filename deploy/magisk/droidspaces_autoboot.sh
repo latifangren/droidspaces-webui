@@ -36,6 +36,8 @@ strip_colors() {
 # One function, so a missing binary can return early whether this file runs on
 # its own or is sourced. The counters are globals for service.sh's summary.
 autoboot() {
+success=0
+failed=0
 log "Droidspaces autoboot started"
 
 if [ ! -x "${DROIDSPACE_BINARY}" ]; then
@@ -50,8 +52,6 @@ fi
 # client boots whether or not its gateway is up: the gateway wires every client
 # it finds when it comes up itself. A single failure never blocks the rest.
 log "Scanning for containers with run_at_boot=1..."
-success=0
-failed=0
 
 TAB=$($BB printf '\t')
 BOOT_TABLE="${DROIDSPACE_DIR}/.autoboot_table"

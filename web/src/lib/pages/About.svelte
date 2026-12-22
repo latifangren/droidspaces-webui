@@ -20,6 +20,7 @@
     BookOpen,
     Box,
   } from 'lucide-svelte';
+  import { APP_VERSION, UPSTREAM_COMMIT, webuiVersion, coreVersion, moduleVersion } from '../version';
 
   export let statusData: any = {};
 
@@ -32,9 +33,6 @@
   let showRawCheck = false;
   let copiedRaw = false;
 
-  const webuiVersion = 'v7.6.0';
-  const coreVersion = 'v7.6.0 (Commit 863eed3)';
-  const moduleVersion = 'v7.6.0 (7600)';
 
   function copyTextToClipboard(text: string): boolean {
     if (!text) return false;
@@ -203,8 +201,8 @@
       </div>
       <div class="text-sm font-bold text-ink">Droidspaces-OSS</div>
       <div class="text-[10px] text-muted space-y-0.5 border-t border-line/60 pt-2">
-        <div>Release: v7.6.0</div>
-        <div>Commit: 863eed3ccd</div>
+        <div>Release: {APP_VERSION}</div>
+        <div>Commit: {UPSTREAM_COMMIT}</div>
         <div>Binary: Musl C static ARM64</div>
       </div>
     </div>

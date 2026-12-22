@@ -162,6 +162,7 @@ type ContainerConfigDetails struct {
 	PIDsLimit         string            `json:"pids_limit,omitempty"`
 	Privileged        string            `json:"privileged,omitempty"`
 	Unprivileged      bool              `json:"unprivileged"`
+	ConvertPending    bool              `json:"convert_pending,omitempty"`
 	CpusetCPUs        string            `json:"cpuset_cpus,omitempty"`
 	AllowSandboxing   bool              `json:"allow_sandboxing"`
 	Binds             []string          `json:"binds,omitempty"`
@@ -200,9 +201,8 @@ type UpdateConfigRequest struct {
 	AllowSwap         bool     `json:"allow_swap,omitempty"`
 	Memory            string   `json:"memory,omitempty"`
 	CPUs              string   `json:"cpus,omitempty"`
-	PIDsLimit         string   `json:"pids_limit,omitempty"`
-	Privileged        string   `json:"privileged,omitempty"`
-	Unprivileged      bool     `json:"unprivileged,omitempty"`
+	PIDsLimit         *string  `json:"pids_limit,omitempty"`
+	Privileged        *string  `json:"privileged,omitempty"`
 	CpusetCPUs        string   `json:"cpuset_cpus,omitempty"`
 	AllowSandboxing   bool     `json:"allow_sandboxing,omitempty"`
 	Binds             []string `json:"binds,omitempty"`
@@ -214,8 +214,10 @@ type UpdateConfigRequest struct {
 }
 
 // ConvertRequest asks for a privileged <-> unprivileged conversion.
+// Unprivileged is a pointer so a missing field is rejected instead of
+// silently meaning "convert to privileged".
 type ConvertRequest struct {
-	Unprivileged bool `json:"unprivileged"`
+	Unprivileged *bool `json:"unprivileged"`
 }
 
 type ExecRequest struct {

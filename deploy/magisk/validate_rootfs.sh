@@ -23,10 +23,14 @@ if [ -z "$TARBALL" ] || [ ! -f "$TARBALL" ]; then
     exit 1
 fi
 
-# Pick a decompressor from the extension (mirrors the extractor).
-case "$TARBALL" in
-    *.xz) DECOMP="$BB xzcat" ;;
-    *)    DECOMP="$BB zcat"  ;;
+# Pick a decompressor from the magic bytes, not the extension: a plain
+# .tar backup must not be fed to zcat, and a misnamed archive must be
+# read as what it actually is. gzip = 1f8b, xz = fd377a585a00.
+MAGIC=$($BB dd if="$TARBALL" bs=6 count=1 2>/dev/null | $BB hexdump -v -e '1/1 "%02x"')
+case "$MAGIC" in
+    1f8b*)        DECOMP="$BB zcat"  ;;
+    fd377a585a00) DECOMP="$BB xzcat" ;;
+    *)            DECOMP="$BB cat"   ;;
 esac
 
 # Stream entry names and confirm the core top-level directories every Linux
@@ -74,7 +78,7 @@ case "$RESULT" in
         exit 2
         ;;
     *)
-        log "Could not read archive (corrupt or not a .tar.gz/.tar.xz?)"
+        log "Could not read archive (corrupt or not a .tar/.tar.gz/.tar.xz?)"
         exit 3
         ;;
 esac

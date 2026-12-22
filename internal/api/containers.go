@@ -277,7 +277,11 @@ func (s *Server) handleLifecycleRoute(w http.ResponseWriter, r *http.Request, na
 			s.sendJSON(w, http.StatusBadRequest, nil, err.Error())
 			return
 		}
-		log, err := s.client.ConvertContainer(name, req.Unprivileged)
+		if req.Unprivileged == nil {
+			s.sendJSON(w, http.StatusBadRequest, nil, "unprivileged field is required")
+			return
+		}
+		log, err := s.client.ConvertContainer(name, *req.Unprivileged)
 		if err != nil {
 			s.sendJSON(w, http.StatusInternalServerError, map[string]string{"log": log}, err.Error())
 			return

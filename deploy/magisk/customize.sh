@@ -6,29 +6,33 @@ ui_print " 100% Standalone Headless Container Host"
 ui_print "****************************************"
 
 DROIDSPACES_DIR="/data/local/Droidspaces"
-mkdir -p "$DROIDSPACES_DIR/bin"
+mkdir -p "$DROIDSPACES_DIR/bin" || abort "! Cannot create $DROIDSPACES_DIR/bin"
 mkdir -p "$DROIDSPACES_DIR/Logs"
 mkdir -p "$DROIDSPACES_DIR/Containers"
 mkdir -p "$DROIDSPACES_DIR/rootfs"
 
-# Install native core C binaries directly to /data/local/Droidspaces/bin/
-if [ -f "$MODPATH/bin/droidspaces" ]; then
-    cp -f "$MODPATH/bin/droidspaces" "$DROIDSPACES_DIR/bin/droidspaces"
-    chmod 755 "$DROIDSPACES_DIR/bin/droidspaces"
-fi
+# Every copy is checked: a module that installs "successfully" with a
+# missing binary or helper script only fails later, at first use, with
+# no hint that the install was incomplete.
+install_file() {
+    src="$1"
+    dst="$2"
+    if [ ! -f "$src" ]; then
+        abort "! Missing bundled file: $src"
+    fi
+    cp -f "$src" "$dst" || abort "! Failed to copy $src to $dst"
+    chmod 755 "$dst" || abort "! Failed to chmod $dst"
+}
 
-if [ -f "$MODPATH/bin/busybox" ]; then
-    cp -f "$MODPATH/bin/busybox" "$DROIDSPACES_DIR/bin/busybox"
-    chmod 755 "$DROIDSPACES_DIR/bin/busybox"
-fi
+# Install native core C binaries directly to /data/local/Droidspaces/bin/
+install_file "$MODPATH/bin/droidspaces" "$DROIDSPACES_DIR/bin/droidspaces"
+install_file "$MODPATH/bin/busybox" "$DROIDSPACES_DIR/bin/busybox"
 
 # Install helper scripts into /data/local/Droidspaces/bin/
 for script in post_extract_fixes.sh sparsemgr.sh export_container.sh rootfs_jail.sh validate_rootfs.sh convert_rootfs.sh; do
-    if [ -f "$MODPATH/$script" ]; then
-        cp -f "$MODPATH/$script" "$DROIDSPACES_DIR/bin/$script"
-        chmod 755 "$DROIDSPACES_DIR/bin/$script"
-    fi
+    install_file "$MODPATH/$script" "$DROIDSPACES_DIR/bin/$script"
 done
+install_file "$MODPATH/bin/chkrunit.sh" "$DROIDSPACES_DIR/bin/chkrunit.sh"
 
 # Enable daemon mode flag so core daemon starts on boot
 echo "1" > "$DROIDSPACES_DIR/.daemon_mode"

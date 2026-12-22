@@ -122,7 +122,14 @@ fi
 
 # Auto-boot containers: the same script the native init path runs, sourced so
 # its success and failed counters land in the summary below.
-. "${MODDIR}/droidspaces_autoboot.sh"
+success=0
+failed=0
+if [ -f "${MODDIR}/droidspaces_autoboot.sh" ]; then
+    . "${MODDIR}/droidspaces_autoboot.sh"
+else
+    log "ERROR: ${MODDIR}/droidspaces_autoboot.sh missing; auto-boot skipped"
+    failed=1
+fi
 
 stop_dmesg_logger
 log "Boot Summary: Daemon: ${DAEMON_STATUS} | ${success} started | ${failed} failed"
