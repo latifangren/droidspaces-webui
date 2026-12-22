@@ -7,6 +7,17 @@ import (
 	"strings"
 )
 
+// isHTTPSRequest reports whether the request arrived over HTTPS, directly
+// or via a TLS-terminating proxy. The session cookie is Secure only then:
+// the WebUI normally serves plain HTTP on the LAN, where a Secure cookie
+// would never be sent back and login would break.
+func isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
 type loginRequest struct {
 	Password string `json:"password"`
 }
@@ -71,7 +82,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600, // 7 days
 	})
@@ -99,6 +110,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -143,7 +155,7 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		Value:    newToken,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   r.TLS != nil,
+		Secure:   isHTTPSRequest(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
 	})

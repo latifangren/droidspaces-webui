@@ -16,6 +16,21 @@ import (
 
 var safeContainerNameRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 
+// backupFilePath resolves a user-supplied backup filename inside dir,
+// rejecting anything that is not a plain file name within it.
+func backupFilePath(dir, fileParam string) (string, string, bool) {
+	cleanName := filepath.Base(fileParam)
+	if cleanName == "." || cleanName == ".." || cleanName == "/" || cleanName == "" {
+		return "", "", false
+	}
+	cleanDir := filepath.Clean(dir)
+	filePath := filepath.Join(cleanDir, cleanName)
+	if !strings.HasPrefix(filePath, cleanDir+string(filepath.Separator)) {
+		return "", "", false
+	}
+	return filePath, cleanName, true
+}
+
 func (s *Server) handleContainers(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -157,8 +172,11 @@ func (s *Server) handleContainerAction(w http.ResponseWriter, r *http.Request) {
 					s.sendJSON(w, http.StatusOK, list, "")
 					return
 				}
-				cleanName := filepath.Base(fileParam)
-				filePath := filepath.Join("/data/local/Droidspaces/Backups", cleanName)
+				filePath, cleanName, ok := backupFilePath("/data/local/Droidspaces/Backups", fileParam)
+				if !ok {
+					s.sendJSON(w, http.StatusBadRequest, nil, "invalid backup filename")
+					return
+				}
 				if _, err := os.Stat(filePath); err != nil {
 					s.sendJSON(w, http.StatusNotFound, nil, "backup file not found")
 					return
@@ -358,9 +376,11 @@ func (s *Server) handleBackupDownload(w http.ResponseWriter, r *http.Request) {
 		s.sendJSON(w, http.StatusBadRequest, nil, "file parameter required")
 		return
 	}
-	cleanName := filepath.Base(fileParam)
-	bDir := runner.GetBackupsDir()
-	filePath := filepath.Join(bDir, cleanName)
+	filePath, cleanName, ok := backupFilePath(runner.GetBackupsDir(), fileParam)
+	if !ok {
+		s.sendJSON(w, http.StatusBadRequest, nil, "invalid backup filename")
+		return
+	}
 	if _, err := os.Stat(filePath); err != nil {
 		s.sendJSON(w, http.StatusNotFound, nil, "backup file not found")
 		return
