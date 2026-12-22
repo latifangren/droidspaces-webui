@@ -22,6 +22,58 @@ import (
 
 type Client struct {
 	binPath string
+
+	// opsMu guards ops, the set of containers with a lifecycle operation
+	// (start/stop/restart/delete/convert/update-config) in flight. A
+	// second operation on the same container is rejected, not queued:
+	// these operations shift rootfs owners and rewrite config, so running
+	// two at once can leave key and owners inconsistent.
+	opsMu sync.Mutex
+	ops   map[string]string
+}
+
+// tryLockContainer claims the lifecycle slot for name or fails with a
+// clear error naming the operation already running.
+func (c *Client) tryLockContainer(name, op string) (func(), error) {
+	c.opsMu.Lock()
+	defer c.opsMu.Unlock()
+	if c.ops == nil {
+		c.ops = make(map[string]string)
+	}
+	if running, ok := c.ops[name]; ok {
+		return nil, fmt.Errorf("container %s is busy: %s already in progress", name, running)
+	}
+	if name != "*" {
+		if running, ok := c.ops["*"]; ok {
+			return nil, fmt.Errorf("container %s is busy: %s already in progress", name, running)
+		}
+	} else if len(c.ops) > 0 {
+		for other, running := range c.ops {
+			return nil, fmt.Errorf("container %s is busy: %s already in progress", other, running)
+		}
+	}
+	c.ops[name] = op
+	return func() {
+		c.opsMu.Lock()
+		delete(c.ops, name)
+		c.opsMu.Unlock()
+	}, nil
+}
+
+// reservedContainerNames collide with exact API routes under
+// /api/containers/, so a container with one of these names could never be
+// managed through the API.
+var reservedContainerNames = map[string]bool{"stop-all": true, "restore": true}
+
+// validateStartName checks a name on the create/start path.
+func validateStartName(name string) error {
+	if !safeContainerNameRegex.MatchString(name) {
+		return fmt.Errorf("invalid container name: %s", name)
+	}
+	if reservedContainerNames[name] {
+		return fmt.Errorf("container name %q is reserved", name)
+	}
+	return nil
 }
 
 func NewClient() *Client {
@@ -334,12 +386,153 @@ func (c *Client) pruneStalePID(name string) {
 	}
 }
 
+// readExistingConfig distinguishes "no container yet" (nil, nil) from a
+// config that exists but cannot be read, which must fail the start instead
+// of being mistaken for a brand-new container.
+func readExistingConfig(name string) (map[string]string, error) {
+	if err := validateStartName(name); err != nil {
+		return nil, err
+	}
+	exists := false
+	for _, cdir := range config.GetContainersDirs() {
+		cdir = filepath.Clean(cdir)
+		cfgPath := filepath.Join(cdir, name, "container.config")
+		if !strings.HasPrefix(cfgPath, cdir+string(filepath.Separator)) {
+			continue
+		}
+		if _, err := os.Stat(cfgPath); err == nil {
+			exists = true
+			break
+		}
+	}
+	cfg, err := config.ReadContainerConfig(name)
+	if err != nil {
+		if exists {
+			return nil, fmt.Errorf("container %s config exists but cannot be read: %w", name, err)
+		}
+		return nil, nil
+	}
+	return cfg, nil
+}
+
+// rootfsReferencedByOther reports whether another container's config points
+// at (or inside, or around) rootfs. Shifting such a tree would break that
+// container, so an unprivileged create must refuse it.
+func rootfsReferencedByOther(name, rootfs string) (string, error) {
+	target, err := filepath.Abs(rootfs)
+	if err != nil {
+		return "", err
+	}
+	target = filepath.Clean(target)
+	overlaps := func(other string) bool {
+		otherAbs, err := filepath.Abs(other)
+		if err != nil {
+			return false
+		}
+		otherAbs = filepath.Clean(otherAbs)
+		return otherAbs == target ||
+			strings.HasPrefix(otherAbs, target+string(filepath.Separator)) ||
+			strings.HasPrefix(target, otherAbs+string(filepath.Separator))
+	}
+	for _, cdir := range config.GetContainersDirs() {
+		entries, err := os.ReadDir(cdir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() || ent.Name() == name {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(cdir, ent.Name(), "container.config")); err != nil {
+				continue
+			}
+			cfg, err := config.ReadContainerConfig(ent.Name())
+			if err != nil {
+				return "", fmt.Errorf("cannot verify rootfs ownership: config of %s is unreadable: %w", ent.Name(), err)
+			}
+			if other := cfg["rootfs_path"]; other != "" && overlaps(other) {
+				return ent.Name(), nil
+			}
+		}
+	}
+	return "", nil
+}
+
+// preflightUnprivilegedRootfs checks everything that can be checked before
+// owners are shifted, so a doomed create does not leave a shifted rootfs
+// with no config recording it.
+func preflightUnprivilegedRootfs(name, rootfs string) error {
+	clean, err := validateRootfsPath(rootfs)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(clean)
+	if err != nil {
+		return fmt.Errorf("rootfs %s not found", clean)
+	}
+	if other, err := rootfsReferencedByOther(name, clean); err != nil {
+		return err
+	} else if other != "" {
+		return fmt.Errorf("rootfs %s is already used by container %s; refusing to shift its owners", clean, other)
+	}
+	if info.IsDir() {
+		// The container root inside is an ordinary host user, so every
+		// directory above the rootfs must be searchable by others.
+		for dir := filepath.Dir(clean); ; dir = filepath.Dir(dir) {
+			st, err := os.Stat(dir)
+			if err != nil {
+				return fmt.Errorf("cannot check parent directory %s: %w", dir, err)
+			}
+			if st.Mode().Perm()&0001 == 0 {
+				if err := os.Chmod(dir, st.Mode().Perm()|0001); err != nil {
+					return fmt.Errorf("parent directory %s is not searchable by others and cannot be fixed: %w", dir, err)
+				}
+			}
+			if dir == string(filepath.Separator) {
+				break
+			}
+		}
+	}
+	return checkConvertible(clean)
+}
+
 func (c *Client) Start(req model.StartRequest) error {
+	if err := validateStartName(req.Name); err != nil {
+		return err
+	}
+	cpuset, err := NormalizeCpusetCPUs(req.CpusetCPUs)
+	if err != nil {
+		return err
+	}
+	req.CpusetCPUs = cpuset
+	ports, err := NormalizePortForwards(req.Port)
+	if err != nil {
+		return err
+	}
+	req.Port = ports
+	binds, err := NormalizeBinds(req.Binds)
+	if err != nil {
+		return err
+	}
+	req.Binds = binds
+
+	unlock, err := c.tryLockContainer(req.Name, "start")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.startInternal(req)
+}
+
+func (c *Client) startInternal(req model.StartRequest) error {
 	c.cleanupRogueConfigs()
 	c.pruneStalePID(req.Name)
 	defer c.cleanupRogueConfigs()
 
-	cfg, _ := config.ReadContainerConfig(req.Name)
+	cfg, err := readExistingConfig(req.Name)
+	if err != nil {
+		return err
+	}
 	if req.RootFS == "" && cfg != nil {
 		req.RootFS = cfg["rootfs_path"]
 	}
@@ -350,6 +543,44 @@ func (c *Client) Start(req model.StartRequest) error {
 		if strings.Contains(strings.ToLower(req.RootFS), "arch") {
 			req.CustomInit = "/bin/bash"
 		}
+	}
+
+	// Unprivileged is a property of the rootfs, not a plain switch: a new
+	// container's rootfs is shifted into the id range before its first
+	// start, and an existing privileged container must go through the
+	// convert flow instead of being silently shifted here.
+	shiftedRootfs := ""
+	if req.Unprivileged {
+		switch {
+		case cfg != nil && isTruthy(cfg["unprivileged"]):
+			// Already unprivileged; the flag below just re-asserts it.
+		case cfg != nil:
+			return fmt.Errorf("container %s already exists as privileged; use Convert to unprivileged instead", req.Name)
+		default:
+			rootfs := req.RootFS
+			if rootfs == "" {
+				rootfs = req.RootFSImg
+			}
+			if rootfs == "" {
+				return fmt.Errorf("unprivileged container needs a rootfs to convert")
+			}
+			if err := preflightUnprivilegedRootfs(req.Name, rootfs); err != nil {
+				return err
+			}
+			if _, err := shiftRootfs(rootfs, true); err != nil {
+				return err
+			}
+			shiftedRootfs = rootfs
+		}
+		// Settings an unprivileged container cannot have (upstream
+		// coerces these with a warning; be explicit instead).
+		if req.Net == "host" {
+			req.Net = "nat"
+		}
+		req.HWAccess = false
+		req.AndroidStorage = false
+		req.ForceCgroupV1 = false
+		req.Privileged = ""
 	}
 
 	args := []string{"start", "--name=" + req.Name}
@@ -464,6 +695,12 @@ func (c *Client) Start(req model.StartRequest) error {
 	if req.Privileged != "" {
 		args = append(args, "--privileged="+req.Privileged)
 	}
+	if req.Unprivileged {
+		args = append(args, "--unprivileged")
+	}
+	if req.CpusetCPUs != "" {
+		args = append(args, "--cpuset-cpus="+req.CpusetCPUs)
+	}
 	if req.AllowSandboxing {
 		args = append(args, "--allow-sandboxing")
 	}
@@ -498,8 +735,22 @@ func (c *Client) Start(req model.StartRequest) error {
 		args = append(args, "-B", b)
 	}
 
-	_, err := c.run(args...)
+	_, err = c.run(args...)
 	if err != nil {
+		if shiftedRootfs != "" {
+			// The rootfs was shifted for a container that never started.
+			// Roll the owners back unless a config recording the
+			// unprivileged state was already written, in which case the
+			// shifted tree is the consistent side to keep.
+			if cfgNow, cfgErr := readExistingConfig(req.Name); cfgErr == nil &&
+				cfgNow != nil && isTruthy(cfgNow["unprivileged"]) {
+				return fmt.Errorf("%w; rootfs owners were shifted and container.config records unprivileged, retry start or convert to finish", err)
+			}
+			if _, backErr := shiftRootfs(shiftedRootfs, false); backErr != nil {
+				return fmt.Errorf("%w; rootfs owners were shifted and rollback failed (%v), convert the rootfs back before creating a privileged container from it", err, backErr)
+			}
+			return fmt.Errorf("%w; rootfs owner shift was rolled back", err)
+		}
 		return err
 	}
 
@@ -529,17 +780,42 @@ func (c *Client) Start(req model.StartRequest) error {
 }
 
 func (c *Client) Stop(name string) error {
+	unlock, err := c.tryLockContainer(name, "stop")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.stopInternal(name)
+}
+
+// stopInternal stops without the lifecycle lock; callers that already hold
+// it (convert, delete) use this to avoid rejecting themselves.
+func (c *Client) stopInternal(name string) error {
 	_, err := c.run("stop", "--name="+name)
 	return err
 }
 
 func (c *Client) Restart(name string) error {
+	unlock, err := c.tryLockContainer(name, "restart")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return c.restartInternal(name)
+}
+
+func (c *Client) restartInternal(name string) error {
 	_, err := c.run("restart", "--name="+name)
 	return err
 }
 
 func (c *Client) Delete(name string) error {
-	_ = c.Stop(name)
+	unlock, err := c.tryLockContainer(name, "delete")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_ = c.stopInternal(name)
 
 	var lastErr error
 	deleted := false

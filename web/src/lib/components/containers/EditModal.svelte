@@ -17,6 +17,7 @@
     Layers,
   } from 'lucide-svelte';
   import { toast } from '../../stores/toast';
+  import { validateCpusetCpus, validatePortForwards } from '../../validation';
 
   export let show: boolean = false;
   export let containerName: string = '';
@@ -72,6 +73,13 @@
   let forceCgroupV1 = false;
   let allowSwap = false;
   let allowSandboxing = true;
+  let unprivileged = false;
+  let cpusetCpus = '';
+  let privileged = '';
+  let pidsLimit = '';
+  let convertPending = false;
+  let convertLog = '';
+  let isConverting = false;
   let customBinds = '';
   let runAtBoot = false;
   let runAtBootPriority = 1;
@@ -100,6 +108,15 @@
 
   $: if (show && containerName) {
     loadConfig();
+  }
+
+  // An unprivileged container cannot have these; keep the form coerced
+  // reactively (not just on load) so what is shown is what gets saved.
+  $: if (unprivileged) {
+    androidStorage = false;
+    hwAccess = false;
+    forceCgroupV1 = false;
+    if (net === 'host') net = 'nat';
   }
 
   async function loadConfig() {
@@ -135,6 +152,11 @@
         forceCgroupV1 = Boolean(d.force_cgroupv1);
         allowSwap = Boolean(d.allow_swap);
         allowSandboxing = Boolean(d.allow_sandboxing);
+        unprivileged = Boolean(d.unprivileged);
+        cpusetCpus = d.cpuset_cpus || '';
+        privileged = d.privileged || '';
+        pidsLimit = d.pids_limit || '';
+        convertPending = Boolean(d.convert_pending);
         customBinds = Array.isArray(d.binds) ? d.binds.join('\n') : '';
         runAtBoot = Boolean(d.run_at_boot);
         runAtBootPriority = d.run_at_boot_priority || 1;
@@ -163,8 +185,64 @@
     }
   }
 
+  async function handleConvert() {
+    if (isConverting || isSubmitting || isLoading) return;
+    const name = containerName;
+    const target = !unprivileged;
+    const label = target ? 'unprivileged' : 'privileged';
+    if (!confirm(`Convert "${name}" to ${label}? The container stops and every file owner in its rootfs is moved. This usually takes a few seconds. Unsaved edits in this dialog will be discarded.`)) {
+      return;
+    }
+    isConverting = true;
+    convertLog = '';
+    try {
+      const res = await fetch(`/api/containers/${name}/convert`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ unprivileged: target }),
+      });
+      const json = await res.json();
+      const log = json.data?.log || json.log || '';
+      const stillCurrent = show && containerName === name;
+      if (json.success) {
+        onSaved();
+        if (stillCurrent) {
+          convertLog = log;
+          toast.success(`"${name}" is now ${label}.`);
+          await loadConfig();
+        }
+      } else if (stillCurrent) {
+        convertLog = log;
+        toast.error('Conversion failed: ' + (json.error || 'Unknown error'));
+        await loadConfig();
+        // loadConfig does not clear the log; restore it in case the
+        // reload raced the assignment above.
+        convertLog = log;
+      }
+    } catch (e: any) {
+      if (show && containerName === name) {
+        toast.error('Conversion error: ' + e.message);
+      }
+    } finally {
+      isConverting = false;
+    }
+  }
+
   async function handleSave(restartNow: boolean = false) {
-    if (!containerName) return;
+    if (!containerName || isConverting || isSubmitting) return;
+
+    const cpusetError = validateCpusetCpus(cpusetCpus);
+    if (cpusetError) {
+      alert(cpusetError);
+      return;
+    }
+    const portError = validatePortForwards(
+      ports ? ports.split(',').map((p) => p.trim()).filter(Boolean) : []
+    );
+    if (portError) {
+      alert(portError);
+      return;
+    }
 
     if (net === 'gateway' && !gateway.trim()) {
       alert('Gateway Container is required when using Gateway network mode.');
@@ -205,6 +283,9 @@
         allow_sandboxing: allowSandboxing,
         memory: ramOptions[ramSliderIndex].value || '',
         cpus: cpuOptions[cpuSliderIndex].value || '',
+        cpuset_cpus: cpusetCpus.trim(),
+        privileged,
+        pids_limit: pidsLimit,
         binds: customBinds ? customBinds.split('\n').map((b) => b.trim()).filter(Boolean) : [],
         run_at_boot: runAtBoot,
         run_at_boot_priority: runAtBoot ? runAtBootPriority : 0,
@@ -262,7 +343,7 @@
             </p>
           </div>
         </div>
-        <button on:click={onClose} class="btn-brutal !p-1 !rounded-md" title="Close">
+        <button on:click={onClose} disabled={isConverting} class="btn-brutal !p-1 !rounded-md disabled:opacity-50" title="Close" aria-label="Close">
           <X size={16} />
         </button>
       </div>
@@ -392,6 +473,15 @@
                   <span>2 Cores</span>
                   <span>4 Cores</span>
                 </div>
+                <label for="edit-cpuset" class="label-brutal">Pin to cores (--cpuset-cpus)</label>
+                <input
+                  id="edit-cpuset"
+                  type="text"
+                  bind:value={cpusetCpus}
+                  placeholder="e.g. 0-3,6"
+                  aria-label="Pin to cores (--cpuset-cpus)"
+                  class="input-brutal w-full font-mono text-xs"
+                />
               </div>
 
               <!-- Allow Swap Toggle -->
@@ -437,7 +527,7 @@
                     <option value="nat">NAT (Isolated Virtual IP)</option>
                     <option value="gateway">Gateway (Router/OpenWrt container)</option>
                     <option value="macvlan">Macvlan {kernelCapabilities && kernelCapabilities.macvlan === 0 ? '(⚠️ No kernel support)' : '(Direct Physical LAN IP)'}</option>
-                    <option value="host">Host (Direct Android Network)</option>
+                    <option value="host" disabled={unprivileged}>Host (Direct Android Network){unprivileged ? ' — unavailable for unprivileged' : ''}</option>
                     <option value="none">None (Offline / Air-gapped)</option>
                   </select>
                 </div>
@@ -473,10 +563,10 @@
                         id="edit-ports"
                         type="text"
                         bind:value={ports}
-                        placeholder="e.g. 8080:80, 2222:22/tcp"
+                        placeholder="e.g. 8080:80, 2222:22/tcp6, 5353:53/udp6"
                         class="input-brutal w-full font-mono text-xs"
                       />
-                      <span class="text-[10px] text-muted">Format: HOST:CONTAINER[/tcp|udp] separated by commas.</span>
+                      <span class="text-[10px] text-muted">Format: HOST:CONTAINER[/tcp|udp|tcp6|udp6] separated by commas.</span>
                     </div>
                     <div>
                       <label for="edit-nat-ip" class="label-brutal">Static NAT IP (--nat-ip)</label>
@@ -623,12 +713,12 @@
           <!-- Tab 3: Display & HW -->
           {#if activeTab === 'hardware'}
             <div class="space-y-3">
-              <label class="flex items-center justify-between p-3 bg-panel-alt rounded-lg border-2 border-line cursor-pointer hover:bg-panel transition">
+              <label class="flex items-center justify-between p-3 bg-panel-alt rounded-lg border-2 border-line transition {unprivileged ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-panel'}">
                 <div>
                   <span class="font-bold text-ink block">Mount /sdcard (-S)</span>
-                  <span class="text-[11px] text-muted block">Bind mount Android shared storage into container /sdcard.</span>
+                  <span class="text-[11px] text-muted block">Bind mount Android shared storage into container /sdcard.{unprivileged ? ' Unavailable for unprivileged containers.' : ''}</span>
                 </div>
-                <input type="checkbox" bind:checked={androidStorage} class="w-4 h-4 rounded accent-primary cursor-pointer" />
+                <input type="checkbox" bind:checked={androidStorage} disabled={unprivileged} class="w-4 h-4 rounded accent-primary cursor-pointer" />
               </label>
 
               <label class="flex items-center justify-between p-3 bg-panel-alt rounded-lg border-2 border-line cursor-pointer hover:bg-panel transition">
@@ -681,12 +771,12 @@
                 <input type="checkbox" bind:checked={pulseAudio} class="w-4 h-4 rounded accent-primary cursor-pointer" />
               </label>
 
-              <label class="flex items-center justify-between p-3 bg-amber-400/10 rounded-lg border-2 border-amber-400/30 cursor-pointer hover:bg-amber-400/20 transition">
+              <label class="flex items-center justify-between p-3 bg-amber-400/10 rounded-lg border-2 border-amber-400/30 transition {unprivileged ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-amber-400/20'}">
                 <div>
                   <span class="font-bold text-amber-400 block">Full Hardware Access (-H)</span>
-                  <span class="text-[11px] text-muted block">Mirrors entire host /dev (raw block devices, USB, sensors). Caution: raw partitions exposed.</span>
+                  <span class="text-[11px] text-muted block">Mirrors entire host /dev (raw block devices, USB, sensors). Caution: raw partitions exposed.{unprivileged ? ' Unavailable for unprivileged containers.' : ''}</span>
                 </div>
-                <input type="checkbox" bind:checked={hwAccess} class="w-4 h-4 rounded accent-amber-400 cursor-pointer" />
+                <input type="checkbox" bind:checked={hwAccess} disabled={unprivileged} class="w-4 h-4 rounded accent-amber-400 cursor-pointer" />
               </label>
             </div>
           {/if}
@@ -694,6 +784,37 @@
           <!-- Tab 4: System & Boot -->
           {#if activeTab === 'security'}
             <div class="space-y-4">
+              <!-- Container Type -->
+              <div class="p-4 bg-panel-alt rounded-lg border-2 border-line space-y-3">
+                <div class="flex items-center justify-between gap-3">
+                  <div>
+                    <span class="font-bold text-ink block">Container Type: {unprivileged ? 'Unprivileged' : 'Privileged'}</span>
+                    <span class="text-[11px] text-muted block">
+                      {unprivileged
+                        ? 'Root inside is an ordinary user on the phone (user namespace).'
+                        : 'Root inside is the device root, held back by Droidspaces.'}
+                      Converting stops the container and moves every rootfs file owner.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isConverting || isSubmitting || isLoading}
+                    on:click={handleConvert}
+                    class="btn-brutal font-black shrink-0 disabled:opacity-50"
+                  >
+                    {isConverting ? 'Converting...' : unprivileged ? 'Convert to privileged' : 'Convert to unprivileged'}
+                  </button>
+                </div>
+                {#if convertPending}
+                  <div class="p-3 bg-amber-400/15 border-2 border-amber-400/40 rounded-lg text-[11px] text-amber-300 flex items-start gap-2">
+                    <Info size={14} class="shrink-0 text-amber-400 mt-0.5" />
+                    <span><strong>Conversion pending:</strong> a previous conversion did not finish, so this container may not start. Run the conversion again to finish it.</span>
+                  </div>
+                {/if}
+                {#if convertLog}
+                  <pre class="p-3 bg-panel border-2 border-line rounded-lg font-mono text-[10px] leading-relaxed text-muted whitespace-pre-wrap break-words max-h-48 overflow-y-auto">{convertLog}</pre>
+                {/if}
+              </div>
               <!-- Auto-boot -->
               <div class="p-4 bg-panel-alt rounded-lg border-2 border-line space-y-3">
                 <div class="flex items-center justify-between">
@@ -751,12 +872,12 @@
               </label>
 
               <!-- Force Cgroup v1 -->
-              <label class="flex items-center justify-between p-3 bg-panel-alt rounded-lg border-2 border-line cursor-pointer hover:bg-panel transition">
+              <label class="flex items-center justify-between p-3 bg-panel-alt rounded-lg border-2 border-line transition {unprivileged ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-panel'}">
                 <div>
                   <span class="font-bold text-ink block">Force Legacy Cgroup v1 (--force-cgroupv1)</span>
-                  <span class="text-[11px] text-muted block">Compatibility fallback for older Android 4.9 kernels without systemd cgroupv2.</span>
+                  <span class="text-[11px] text-muted block">Compatibility fallback for older Android 4.9 kernels without systemd cgroupv2.{unprivileged ? ' Unavailable for unprivileged containers.' : ''}</span>
                 </div>
-                <input type="checkbox" bind:checked={forceCgroupV1} class="w-4 h-4 rounded accent-primary cursor-pointer" />
+                <input type="checkbox" bind:checked={forceCgroupV1} disabled={unprivileged} class="w-4 h-4 rounded accent-primary cursor-pointer" />
               </label>
             </div>
           {/if}
@@ -789,7 +910,7 @@
               </div>
 
               <div>
-                <label for="edit-custom-binds" class="label-brutal">Custom Bind Mounts (/host:/container[:ro] per line)</label>
+                <label for="edit-custom-binds" class="label-brutal">Custom Bind Mounts (/host:/container[:ro][:owner] per line)</label>
                 <textarea
                   id="edit-custom-binds"
                   bind:value={customBinds}
@@ -809,8 +930,8 @@
         <button
           type="button"
           on:click={onClose}
-          disabled={isSubmitting}
-          class="btn-brutal !py-2 !px-4 text-xs cursor-pointer"
+          disabled={isSubmitting || isConverting}
+          class="btn-brutal !py-2 !px-4 text-xs cursor-pointer disabled:opacity-50"
         >
           Cancel
         </button>
@@ -820,7 +941,7 @@
             <button
               type="button"
               on:click={() => handleSave(true)}
-              disabled={isSubmitting || isLoading}
+              disabled={isSubmitting || isLoading || isConverting}
               class="btn-brutal bg-amber-400 text-black !py-2 !px-4 text-xs font-black flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               title="Save changes and immediately restart container"
             >
@@ -837,7 +958,7 @@
           <button
             type="button"
             on:click={() => handleSave(false)}
-            disabled={isSubmitting || isLoading}
+            disabled={isSubmitting || isLoading || isConverting}
             class="btn-brutal btn-brutal-primary !py-2 !px-4 text-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             title="Save changes to container.config (applies on next start)"
           >

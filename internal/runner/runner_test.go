@@ -535,6 +535,7 @@ func TestClientConfigAndNetworkDelegation(t *testing.T) {
 }
 
 func TestRestoreEndToEndAndSparseClone(t *testing.T) {
+	installFakeJail(t)
 	c := newTestClient()
 	tmpDir := t.TempDir()
 	t.Setenv("DROIDSPACES_CONTAINERS_DIR", filepath.Join(tmpDir, "Containers"))
@@ -563,7 +564,11 @@ func TestRestoreEndToEndAndSparseClone(t *testing.T) {
 
 	// 2. Prepare mock archive for Restore
 	stageDir := filepath.Join(tmpDir, "stage")
-	_ = os.MkdirAll(filepath.Join(stageDir, "rootfs", "etc"), 0755)
+	// Real backup layout: rootfs contents at the top level, header
+	// container.config beside them.
+	for _, d := range []string{"bin", "sbin", "etc", "usr"} {
+		_ = os.MkdirAll(filepath.Join(stageDir, d), 0755)
+	}
 	_ = os.WriteFile(filepath.Join(stageDir, "container.config"), []byte("name=stage\nstatic_nat_ip=172.28.1.50\n"), 0644)
 
 	backupFile := filepath.Join(tmpBackups, "box-alpha_20240101.tar.gz")
@@ -664,8 +669,8 @@ func TestStartComprehensiveAndDiskSize(t *testing.T) {
 	}
 }
 
-
 func TestRestoreUncompressedAndAutoStart(t *testing.T) {
+	installFakeJail(t)
 	c := newTestClient()
 	tmpDir := t.TempDir()
 	t.Setenv("DROIDSPACES_CONTAINERS_DIR", filepath.Join(tmpDir, "Containers"))
@@ -680,7 +685,11 @@ func TestRestoreUncompressedAndAutoStart(t *testing.T) {
 	}()
 
 	stageDir := filepath.Join(tmpDir, "stage2")
-	_ = os.MkdirAll(filepath.Join(stageDir, "rootfs", "etc"), 0755)
+	// Real backup layout: rootfs contents at the top level, header
+	// container.config beside them.
+	for _, d := range []string{"bin", "sbin", "etc", "usr"} {
+		_ = os.MkdirAll(filepath.Join(stageDir, d), 0755)
+	}
 	_ = os.WriteFile(filepath.Join(stageDir, "container.config"), []byte("name=stage2\n"), 0644)
 
 	// Uncompressed tar

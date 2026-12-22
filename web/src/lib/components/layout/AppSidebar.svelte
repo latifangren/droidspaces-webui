@@ -11,6 +11,7 @@
     ChevronRight,
     Activity,
   } from 'lucide-svelte';
+  import { APP_VERSION } from '../../version';
 
   export let currentRoute: string = 'dashboard';
   export let collapsed: boolean = false;
@@ -47,7 +48,7 @@
         <div class="font-black text-sm tracking-tight text-ink uppercase truncate">
           Droidspaces
         </div>
-        <span class="badge-brutal !text-[9px] bg-lime text-black ml-1">v7.2.0</span>
+        <span class="badge-brutal !text-[9px] bg-lime text-black ml-1">{APP_VERSION}</span>
       {/if}
     </div>
 

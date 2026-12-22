@@ -2,15 +2,17 @@ package templates
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/latifangren/droidspaces-webui/internal/model"
+	"github.com/latifangren/droidspaces-webui/internal/rootfsarchive"
 )
 
 var safeTemplateIDRegex = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
@@ -50,6 +53,15 @@ var (
 	activeJob    string
 	jobProgress  string
 	jobError     string
+	jobWarning   string
+)
+
+// Marker files written into an installed template directory. Installed
+// is only claimed for a completed install (marker or a legacy complete
+// rootfs layout), never for a partial extraction directory.
+const (
+	templateMarkerFile  = ".ds-template-installed"
+	templateWarningFile = ".ds-template-warning"
 )
 
 var defaultCatalog = []model.TemplateInfo{
@@ -111,7 +123,7 @@ var defaultCatalog = []model.TemplateInfo{
 		MinRAM:      "256 MB",
 		Arch:        "aarch64",
 		Version:     "rolling",
-		URL:         "http://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
+		URL:         "https://os.archlinuxarm.org/os/ArchLinuxARM-aarch64-latest.tar.gz",
 		Type:        "tar.gz",
 		SizeMB:      420,
 		Description: "[VANILLA / LXC] Rolling-release distribution with pacman package manager. Bleeding-edge packages for advanced developers.",
@@ -180,6 +192,7 @@ var defaultCatalog = []model.TemplateInfo{
 		SizeMB:      45,
 		Description: "[VANILLA / LXC - KERNEL 5.4+] Popular OpenWrt fork with extensive pre-bundled package feeds.",
 		Origin:      "vanilla",
+		SHA256:      "10a87f83f5ece1550f2eb36578eef2cae4d3bd1d2621f85fafb785995eb18f32",
 	},
 }
 
@@ -240,8 +253,11 @@ func ListTemplates() []model.TemplateInfo {
 				}
 			}
 
-			if chosenDir != "" {
+			if chosenDir != "" && templateInstalled(chosenDir, res[i].Type) {
 				res[i].Installed = true
+				if warn, err := os.ReadFile(filepath.Join(chosenDir, templateWarningFile)); err == nil && len(warn) > 0 {
+					res[i].Description += " [Warning: " + strings.TrimSpace(string(warn)) + "]"
+				}
 				matchedPaths[chosenDir] = true
 				if res[i].Type == "img" {
 					imgFile := filepath.Join(chosenDir, "rootfs.img")
@@ -265,6 +281,9 @@ func ListTemplates() []model.TemplateInfo {
 			continue
 		}
 		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".staging-") || strings.HasPrefix(entry.Name(), ".trash-") || entry.Name() == archiveCacheDirName {
+				continue
+			}
 			fullPath := filepath.Join(sDir, entry.Name())
 			if matchedPaths[fullPath] {
 				continue
@@ -412,6 +431,13 @@ func GetDownloadStatus() (string, string, string) {
 	return activeJob, jobProgress, jobError
 }
 
+// GetDownloadWarning returns the non-fatal warning of the last completed
+// install (e.g. post-extract fixes skipped), or "".
+func GetDownloadWarning() string {
+	downloadLock.Lock()
+	defer downloadLock.Unlock()
+	return jobWarning
+}
 
 func resolveDownloadURL(t *model.TemplateInfo, client *http.Client) string {
 	if !strings.Contains(t.URL, "images.linuxcontainers.org") {
@@ -460,46 +486,144 @@ func extractArchive(archivePath, targetDir, archiveType string) error {
 	if err := os.MkdirAll(targetDir, 0755); err != nil {
 		return err
 	}
-
 	if archiveType == "img" {
+		if err := validateExt4Image(archivePath); err != nil {
+			return err
+		}
 		destImg := filepath.Join(targetDir, "rootfs.img")
-		return os.Rename(archivePath, destImg)
-	}
-
-	bbCandidates := []string{
-		"/data/local/Droidspaces/bin/busybox",
-		"/data/adb/ksu/bin/busybox",
-		"/data/adb/magisk/busybox",
-		"busybox",
-	}
-	var busyboxPath string
-	for _, b := range bbCandidates {
-		if _, err := os.Stat(b); err == nil {
-			busyboxPath = b
-			break
-		} else if p, err := exec.LookPath(b); err == nil {
-			busyboxPath = p
-			break
+		if err := os.Rename(archivePath, destImg); err != nil {
+			// Cross-filesystem rename: copy, then remove the source.
+			if cerr := copyFileBytes(archivePath, destImg); cerr != nil {
+				return cerr
+			}
+			_ = os.Remove(archivePath)
 		}
+		return nil
 	}
+	// Jailed extraction only (upstream v7.6.0): no unjailed tar fallback.
+	return rootfsarchive.Extract(archivePath, targetDir, archiveType)
+}
 
-	if busyboxPath != "" {
-		cmd := exec.Command(busyboxPath, "tar", "-xf", archivePath, "-C", targetDir)
-		if _, err := cmd.CombinedOutput(); err == nil {
-			return nil
-		}
+// validateExt4Image checks the ext2/3/4 magic (0xEF53 at offset 1080)
+// so an HTML error page or truncated download is never installed as a
+// rootfs image.
+func validateExt4Image(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
 	}
-
-	var cmd *exec.Cmd
-	if archiveType == "tar.gz" {
-		cmd = exec.Command("tar", "-xzf", archivePath, "-C", targetDir)
-	} else {
-		cmd = exec.Command("tar", "-xJf", archivePath, "-C", targetDir)
+	defer f.Close()
+	magic := make([]byte, 2)
+	if _, err := f.ReadAt(magic, 1080); err != nil {
+		return fmt.Errorf("rootfs image too small or unreadable: %w", err)
 	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("tar extraction failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
+	if magic[0] != 0x53 || magic[1] != 0xEF {
+		return fmt.Errorf("downloaded file is not an ext4 rootfs image (bad magic)")
 	}
 	return nil
+}
+
+func copyFileBytes(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// templateInstalled reports whether dir holds a completed template: the
+// install marker, a valid rootfs.img, or a legacy complete rootfs layout
+// (etc plus usr/bin) from installs predating the marker.
+func templateInstalled(dir, typ string) bool {
+	if _, err := os.Stat(filepath.Join(dir, templateMarkerFile)); err == nil {
+		return true
+	}
+	if typ == "img" {
+		return validateExt4Image(filepath.Join(dir, "rootfs.img")) == nil
+	}
+	if _, err := os.Stat(filepath.Join(dir, "rootfs.img")); err == nil {
+		return validateExt4Image(filepath.Join(dir, "rootfs.img")) == nil
+	}
+	_, etcErr := os.Stat(filepath.Join(dir, "etc"))
+	_, usrErr := os.Stat(filepath.Join(dir, "usr"))
+	_, binErr := os.Stat(filepath.Join(dir, "bin"))
+	return etcErr == nil && (usrErr == nil || binErr == nil)
+}
+
+var safeTemplateTypeRegex = regexp.MustCompile(`^(tar\.gz|tar\.xz|tar|img)$`)
+
+// validateTemplateInstall rejects catalog entries (official entries come
+// from remote JSON) whose ID or type could escape the rootfs store, and
+// non-HTTPS download URLs (loopback HTTP stays allowed for local tests).
+func validateTemplateInstall(t *model.TemplateInfo, storage string) (targetDir, tmpArchive string, err error) {
+	if !safeTemplateIDRegex.MatchString(t.ID) || strings.Contains(t.ID, "..") {
+		return "", "", fmt.Errorf("invalid template ID: %q", t.ID)
+	}
+	if !safeTemplateTypeRegex.MatchString(t.Type) {
+		return "", "", fmt.Errorf("invalid template type: %q", t.Type)
+	}
+	u, uerr := url.Parse(t.URL)
+	if uerr != nil || u.Host == "" {
+		return "", "", fmt.Errorf("invalid template URL: %q", t.URL)
+	}
+	loopback := u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1"
+	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
+		return "", "", fmt.Errorf("template URL must use HTTPS: %q", t.URL)
+	}
+	storage = filepath.Clean(storage)
+	targetDir = filepath.Join(storage, t.ID)
+	tmpArchive = filepath.Join(storage, t.ID+"_temp."+t.Type)
+	for _, p := range []string{targetDir, tmpArchive} {
+		if !strings.HasPrefix(filepath.Clean(p), storage+string(filepath.Separator)) {
+			return "", "", fmt.Errorf("template path escapes rootfs store: %q", p)
+		}
+	}
+	return targetDir, tmpArchive, nil
+}
+
+func stagingDir(storage, id string) string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return filepath.Join(storage, ".staging-"+id+"-"+hex.EncodeToString(b[:]))
+}
+
+// swapIntoPlace replaces targetDir with the completed staging dir. The
+// old tree is renamed aside first and only deleted after the new tree
+// is in place; a failed rename restores it.
+func swapIntoPlace(staging, targetDir string) error {
+	trash := ""
+	if _, err := os.Stat(targetDir); err == nil {
+		trash = filepath.Join(filepath.Dir(targetDir),
+			".trash-"+filepath.Base(targetDir)+"-"+hex.EncodeToString(randomBytes(6)))
+		if err := os.Rename(targetDir, trash); err != nil {
+			return fmt.Errorf("moving old template aside: %w", err)
+		}
+	}
+	if err := os.Rename(staging, targetDir); err != nil {
+		if trash != "" {
+			_ = os.Rename(trash, targetDir)
+		}
+		return fmt.Errorf("installing template: %w", err)
+	}
+	if trash != "" {
+		_ = os.RemoveAll(trash)
+	}
+	return nil
+}
+
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return b
 }
 
 type progressWriter struct {
@@ -556,6 +680,7 @@ func StartDownload(templateID string) error {
 	activeJob = templateID
 	jobProgress = "Connecting to server..."
 	jobError = ""
+	jobWarning = ""
 	downloadLock.Unlock()
 
 	t := findTemplate(templateID)
@@ -565,96 +690,58 @@ func StartDownload(templateID string) error {
 		downloadLock.Unlock()
 		return fmt.Errorf("template %s not found", templateID)
 	}
+	storage := GetStorageDir()
+	targetDir, tmpArchive, verr := validateTemplateInstall(t, storage)
+	if verr != nil {
+		downloadLock.Lock()
+		activeJob = ""
+		downloadLock.Unlock()
+		return verr
+	}
 
 	go func() {
-		storage := GetStorageDir()
-		targetDir := filepath.Join(storage, t.ID)
-		tmpArchive := filepath.Join(storage, t.ID+"_temp."+t.Type)
-
-		out, err := os.Create(tmpArchive)
-		if err != nil {
-			setJobError(fmt.Sprintf("create file failed: %v", err))
-			return
-		}
-
 		dialer := &net.Dialer{
 			Timeout:  15 * time.Second,
 			Resolver: net.DefaultResolver,
 		}
-
-		tlsConfig := createSecureTLSConfig()
 		client := &http.Client{
 			Transport: &http.Transport{
 				DialContext:     dialer.DialContext,
-				TLSClientConfig: tlsConfig,
+				TLSClientConfig: createSecureTLSConfig(),
 			},
 			Timeout: 30 * time.Minute,
 		}
 
-
 		downloadURL := resolveDownloadURL(t, client)
 		log.Printf("[templates] Starting download for %s from %s", t.ID, downloadURL)
 
-		req, err := http.NewRequest("GET", downloadURL, nil)
+		spec, hasSource := checksumSourceFor(downloadURL)
+		err := downloadVerifiedArchive(client, downloadRequest{
+			TemplateID: t.ID,
+			Type:       t.Type,
+			URL:        downloadURL,
+			Dest:       tmpArchive,
+			CacheDir:   filepath.Join(storage, archiveCacheDirName),
+			PinnedSHA:  t.SHA256,
+			Checksum:   spec,
+			HasSource:  hasSource,
+			OnProgress: func(downloaded, total int64) {
+				downloadLock.Lock()
+				if total > 0 {
+					pct := float64(downloaded) / float64(total) * 100
+					jobProgress = fmt.Sprintf("%.1f MB / %.1f MB (%.0f%%)",
+						float64(downloaded)/(1024*1024),
+						float64(total)/(1024*1024),
+						pct)
+				} else {
+					jobProgress = fmt.Sprintf("%.1f MB downloaded", float64(downloaded)/(1024*1024))
+				}
+				downloadLock.Unlock()
+			},
+		})
 		if err != nil {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("create request failed: %v", err))
+			setJobError(err.Error())
 			return
-		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 Droidspaces-WebUI/1.0 (Android aarch64)")
-
-		resp, err := client.Do(req)
-		if err != nil {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("download failed: %v", err))
-			return
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			out.Close()
-			_ = os.Remove(tmpArchive)
-			setJobError(fmt.Sprintf("server returned HTTP %d %s", resp.StatusCode, resp.Status))
-			return
-		}
-
-		contentLength := resp.ContentLength
-			pw := &progressWriter{
-				total: contentLength,
-				onProgress: func(downloaded, total int64) {
-					downloadLock.Lock()
-					if total > 0 {
-						pct := float64(downloaded) / float64(total) * 100
-						jobProgress = fmt.Sprintf("%.1f MB / %.1f MB (%.0f%%)",
-							float64(downloaded)/(1024*1024),
-							float64(total)/(1024*1024),
-							pct)
-					} else {
-						jobProgress = fmt.Sprintf("%.1f MB downloaded", float64(downloaded)/(1024*1024))
-					}
-					downloadLock.Unlock()
-				},
-			}
-
-			if _, err := io.Copy(out, io.TeeReader(resp.Body, pw)); err != nil {
-				out.Close()
-				_ = os.Remove(tmpArchive)
-				setJobError(fmt.Sprintf("streaming failed: %v", err))
-				return
-			}
-			out.Close()
-
-		if t.SHA256 != "" {
-			downloadLock.Lock()
-			jobProgress = "Verifying SHA-256 integrity..."
-			downloadLock.Unlock()
-			if err := verifySHA256(tmpArchive, t.SHA256); err != nil {
-				_ = os.Remove(tmpArchive)
-				setJobError(fmt.Sprintf("integrity verification failed: %v", err))
-				return
-			}
 		}
 
 		log.Printf("[templates] Download complete for %s, extracting to %s", t.ID, targetDir)
@@ -663,62 +750,70 @@ func StartDownload(templateID string) error {
 		jobProgress = "Extracting archive to rootfs folder..."
 		downloadLock.Unlock()
 
-		if err := extractArchive(tmpArchive, targetDir, t.Type); err != nil {
+		// Extract into staging and swap only after extraction and fixes:
+		// a failed install never leaves a partial tree registered as
+		// Installed, and a reinstall never merges into the old tree.
+		staging := stagingDir(storage, t.ID)
+		if err := extractArchive(tmpArchive, staging, t.Type); err != nil {
 			_ = os.Remove(tmpArchive)
+			_ = os.RemoveAll(staging)
 			setJobError(fmt.Sprintf("extraction failed: %v", err))
 			return
 		}
 		_ = os.Remove(tmpArchive)
 
-		applyPostExtractFixes(targetDir)
+		warning := ""
+		if t.Type == "img" {
+			// Loop-mount the image and run the fixes jailed inside it;
+			// only a mount that cannot be made degrades to a warning.
+			if err := rootfsarchive.ApplyPostExtractFixesToImage(
+				filepath.Join(staging, "rootfs.img")); err != nil {
+				warning = fmt.Sprintf("post-extract fixes skipped for disk image: %v", err)
+				log.Printf("[templates] %s: %s", t.ID, warning)
+			}
+		} else if err := applyPostExtractFixes(staging); err != nil {
+			warning = fmt.Sprintf("post-extract fixes failed: %v", err)
+			log.Printf("[templates] %s: %s", t.ID, warning)
+		}
+		_ = os.WriteFile(filepath.Join(staging, templateMarkerFile),
+			[]byte(t.ID+"\n"), 0644)
+		if warning != "" {
+			_ = os.WriteFile(filepath.Join(staging, templateWarningFile),
+				[]byte(warning+"\n"), 0644)
+		}
+		if err := swapIntoPlace(staging, targetDir); err != nil {
+			_ = os.RemoveAll(staging)
+			setJobError(fmt.Sprintf("install failed: %v", err))
+			return
+		}
 
 		log.Printf("[templates] Successfully installed template: %s", t.ID)
 
 		downloadLock.Lock()
 		activeJob = ""
-		jobProgress = ""
 		jobError = ""
+		jobWarning = warning
+		if warning != "" {
+			jobProgress = "Installed with warnings: " + warning
+		} else {
+			jobProgress = ""
+		}
 		downloadLock.Unlock()
 	}()
 
 	return nil
 }
 
-func applyPostExtractFixes(targetDir string) {
-	scriptCandidates := []string{
-		"/data/local/Droidspaces/bin/post_extract_fixes.sh",
-		"/data/adb/modules/droidspaces/post_extract_fixes.sh",
-		"deploy/magisk/post_extract_fixes.sh",
-		"post_extract_fixes.sh",
+func applyPostExtractFixes(targetDir string) error {
+	// The fixes run jailed inside the rootfs, like upstream. There is no
+	// host-side fallback writing into the tree: a symlink the archive
+	// planted at etc/resolv.conf would otherwise aim that write at the host.
+	if err := rootfsarchive.ApplyPostExtractFixes(targetDir); err != nil {
+		log.Printf("[templates] post-extract fixes skipped for %s: %v", targetDir, err)
+		return err
 	}
-
-	for _, s := range scriptCandidates {
-		if _, err := os.Stat(s); err == nil {
-			log.Printf("[templates] Running post_extract_fixes.sh on %s...", targetDir)
-			shPath := "/system/bin/sh"
-			if _, err := os.Stat(shPath); err != nil {
-				shPath = "sh"
-			}
-			cmd := exec.Command(shPath, s, targetDir)
-			if err := cmd.Run(); err == nil {
-				return
-			}
-			break
-		}
-	}
-
-	// Native fallback: configure AID_INET groups in /etc/group and DNS in /etc/resolv.conf
-	_ = os.MkdirAll(filepath.Join(targetDir, "etc"), 0755)
-	grpPath := filepath.Join(targetDir, "etc/group")
-	if data, err := os.ReadFile(grpPath); err == nil {
-		grpStr := string(data)
-		if !strings.Contains(grpStr, ":3003:") {
-			grpStr += "\naid_inet:x:3003:root\naid_net_raw:x:3004:root\naid_net_admin:x:3005:root\n"
-			_ = os.WriteFile(grpPath, []byte(grpStr), 0644)
-		}
-	}
-	resolvPath := filepath.Join(targetDir, "etc/resolv.conf")
-	_ = os.WriteFile(resolvPath, []byte("nameserver 1.1.1.1\nnameserver 8.8.8.8\n"), 0644)
+	log.Printf("[templates] post-extract fixes applied to %s", targetDir)
+	return nil
 }
 
 var extraCAPaths []string

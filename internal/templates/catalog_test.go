@@ -125,7 +125,9 @@ func TestListTemplatesDefaultCatalogInstalled(t *testing.T) {
 	// Matched by ID with rootfs.img
 	debDir := filepath.Join(tmpDir, "debian-12")
 	_ = os.MkdirAll(debDir, 0755)
-	_ = os.WriteFile(filepath.Join(debDir, "rootfs.img"), []byte("img"), 0644)
+	imgData := make([]byte, 2048)
+	imgData[1080], imgData[1081] = 0x53, 0xEF
+	_ = os.WriteFile(filepath.Join(debDir, "rootfs.img"), imgData, 0644)
 
 	// Matched by distro name
 	ubDir := filepath.Join(tmpDir, "ubuntu")
@@ -241,7 +243,9 @@ func TestCreateSecureTLSConfig(t *testing.T) {
 func TestExtractArchiveImg(t *testing.T) {
 	tmpDir := t.TempDir()
 	fakeImg := filepath.Join(tmpDir, "source.img")
-	_ = os.WriteFile(fakeImg, []byte("raw image data"), 0644)
+	imgData := make([]byte, 2048)
+	imgData[1080], imgData[1081] = 0x53, 0xEF // ext4 magic
+	_ = os.WriteFile(fakeImg, imgData, 0644)
 
 	targetDir := filepath.Join(tmpDir, "extracted")
 	if err := extractArchive(fakeImg, targetDir, "img"); err != nil {
@@ -249,8 +253,14 @@ func TestExtractArchiveImg(t *testing.T) {
 	}
 
 	destImg := filepath.Join(targetDir, "rootfs.img")
-	if data, err := os.ReadFile(destImg); err != nil || string(data) != "raw image data" {
+	if data, err := os.ReadFile(destImg); err != nil || len(data) != 2048 {
 		t.Errorf("rootfs.img content mismatch or error: %v", err)
+	}
+	// A non-ext4 payload must be rejected, not installed as an image.
+	notImg := filepath.Join(tmpDir, "not.img")
+	_ = os.WriteFile(notImg, []byte("<html>404</html>"), 0644)
+	if err := extractArchive(notImg, filepath.Join(tmpDir, "bad"), "img"); err == nil {
+		t.Error("extractArchive accepted a non-ext4 image")
 	}
 
 	// Extract to invalid target dir
@@ -260,13 +270,15 @@ func TestExtractArchiveImg(t *testing.T) {
 }
 
 func TestApplyPostExtractFixes(t *testing.T) {
+	// Without the jail bundle the fixes are skipped, and nothing is
+	// written into the tree from the host side (a planted symlink at
+	// etc/resolv.conf must not aim a host write outside the rootfs).
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	applyPostExtractFixes(tmpDir)
-
-	// Check that /etc/resolv.conf was created if it didn't exist
-	resolv := filepath.Join(tmpDir, "etc", "resolv.conf")
-	if data, err := os.ReadFile(resolv); err != nil || !strings.Contains(string(data), "nameserver") {
-		t.Errorf("resolv.conf was not created properly: %v", err)
+	if _, err := os.Stat(filepath.Join(tmpDir, "etc", "resolv.conf")); !os.IsNotExist(err) {
+		t.Errorf("host-side fallback wrote into the rootfs: stat err=%v", err)
 	}
 }
 
@@ -335,6 +347,8 @@ func TestStartDownloadBusy(t *testing.T) {
 }
 
 func TestApplyPostExtractFixesWithExistingGroup(t *testing.T) {
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	etcDir := filepath.Join(tmpDir, "etc")
 	_ = os.MkdirAll(etcDir, 0755)
@@ -344,10 +358,9 @@ func TestApplyPostExtractFixesWithExistingGroup(t *testing.T) {
 	applyPostExtractFixes(tmpDir)
 
 	data, err := os.ReadFile(grpFile)
-	if err != nil || !strings.Contains(string(data), ":3003:") {
-		t.Errorf("expected group file to contain AID_INET: %v, %s", err, string(data))
+	if err != nil || strings.Contains(string(data), ":3003:") {
+		t.Errorf("group file must stay untouched without the jail: %v, %s", err, string(data))
 	}
-	applyPostExtractFixes(tmpDir)
 }
 
 func TestExtractArchiveFailures(t *testing.T) {
@@ -366,9 +379,11 @@ func TestStartDownloadSuccess(t *testing.T) {
 	defer os.Setenv("DROIDSPACES_ROOTFS_DIR", origStorage)
 	os.Setenv("DROIDSPACES_ROOTFS_DIR", tmpStorage)
 
+	imgData := make([]byte, 2048)
+	imgData[1080], imgData[1081] = 0x53, 0xEF
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "10")
-		_, _ = w.Write([]byte("0123456789"))
+		w.Header().Set("Content-Length", "2048")
+		_, _ = w.Write(imgData)
 	}))
 	defer ts.Close()
 
@@ -448,6 +463,12 @@ func TestStartDownloadHttpFailure(t *testing.T) {
 }
 
 func TestExtractArchiveSuccess(t *testing.T) {
+	// Extraction is jailed-only since the v7.6.0 upgrade: without the
+	// bundled BusyBox and rootfs_jail.sh it fails closed instead of
+	// unpacking unjailed. The contained-extraction attack test lives in
+	// internal/rootfsarchive.
+	t.Setenv("DSWEB_SCRIPT_DIR", t.TempDir())
+	t.Setenv("DSWEB_BUSYBOX", filepath.Join(t.TempDir(), "no-busybox"))
 	tmpDir := t.TempDir()
 	sourceDir := filepath.Join(tmpDir, "src")
 	_ = os.MkdirAll(sourceDir, 0755)
@@ -457,8 +478,11 @@ func TestExtractArchiveSuccess(t *testing.T) {
 	cmd := exec.Command("tar", "-czf", tarFile, "-C", sourceDir, ".")
 	if err := cmd.Run(); err == nil {
 		targetDir := filepath.Join(tmpDir, "dest")
-		if err := extractArchive(tarFile, targetDir, "tar.gz"); err != nil {
-			t.Errorf("extractArchive failed: %v", err)
+		if err := extractArchive(tarFile, targetDir, "tar.gz"); err == nil {
+			t.Errorf("extractArchive without the jail must fail closed")
+		}
+		if _, err := os.Stat(filepath.Join(targetDir, "file.txt")); !os.IsNotExist(err) {
+			t.Errorf("archive was unpacked unjailed: stat err=%v", err)
 		}
 	}
 }
@@ -504,5 +528,28 @@ func TestOfficialTemplatesAndChecksum(t *testing.T) {
 	}
 	if err := verifySHA256(sampleFile, "wronghash"); err == nil {
 		t.Errorf("expected verifySHA256 error on wrong hash")
+	}
+}
+
+func TestValidateTemplateInstall(t *testing.T) {
+	storage := t.TempDir()
+	good := &model.TemplateInfo{ID: "debian-12", Type: "tar.xz", URL: "https://example.com/rootfs.tar.xz"}
+	if _, _, err := validateTemplateInstall(good, storage); err != nil {
+		t.Errorf("valid template rejected: %v", err)
+	}
+	for _, bad := range []*model.TemplateInfo{
+		{ID: "../../Containers/x", Type: "tar.gz", URL: "https://example.com/a.tar.gz"},
+		{ID: "ok", Type: "../../etc", URL: "https://example.com/a"},
+		{ID: "ok", Type: "tar.gz", URL: "http://example.com/a.tar.gz"},
+		{ID: "ok", Type: "tar.gz", URL: "ftp://example.com/a.tar.gz"},
+	} {
+		if _, _, err := validateTemplateInstall(bad, storage); err == nil {
+			t.Errorf("validateTemplateInstall(%+v) accepted", bad)
+		}
+	}
+	for _, tpl := range defaultCatalog {
+		if _, _, err := validateTemplateInstall(&tpl, storage); err != nil {
+			t.Errorf("default catalog entry %s invalid: %v", tpl.ID, err)
+		}
 	}
 }

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [v7.6.0-webui] - 2026-12-22
+
+### Highlights & Engine Upgrade
+- **Upgraded Core C Musl Runtime v7.2.0 -> v7.6.0** (upstream releases v7.3.0, v7.4.0, v7.5.0, v7.6.0):
+  - Binary source: [ravindu644/Droidspaces-OSS](https://github.com/ravindu644/Droidspaces-OSS) v7.6.0 release assets, commit `863eed3ccdefc265566d8d11c3dcd48bad86b9d0`.
+  - Bundled `droidspaces` (aarch64) sha256 `8539f4bc7866430a8586d1d8f68504fce74f0b856aabdd3f1c6d6437a9e66b13`, `busybox` sha256 `7a785d88c0879066ddb7d2b5eaf3e2e8b665bca7e79acd5bebea9d2222e1fd18`, both verified against the release `SHA256SUMS` / asset digests.
+  - Helper scripts refreshed from the same release: `sparsemgr.sh`, `post_extract_fixes.sh`, `export_container.sh`, `chkrunit.sh`, `sepolicy.rule`, plus new `rootfs_jail.sh`, `validate_rootfs.sh`, `convert_rootfs.sh`, `droidspaces_autoboot.sh` (boot service now sources the shared autoboot script; WebUI launch block kept).
+
+### Security
+- **Jailed rootfs extraction**: template installs and backup restores no longer unpack archives with host-side `tar -xf` as root. Tar runs jailed inside the destination tree, the archive is validated as a Linux rootfs first, host header members (`container.config`, `container.env`) are excluded, and post-extract fixes run inside the jail. Missing bundle pieces fail closed; there is no unjailed fallback.
+- Reboot once after updating the module: the old daemon keeps running until then (upstream v7.6.0 note). `pactl load-module` no longer works inside containers.
+
+### Added
+- **Unprivileged containers**: `--unprivileged` toggle in Create (rootfs owners converted before first start, incompatible settings coerced off) and Convert to unprivileged/privileged in Edit -> Security & Boot (`POST /api/containers/{name}/convert`), with upstream's shift/config ordering and rollback on failure.
+- **CPU pinning**: `--cpuset-cpus` field in Create/Edit, validated server-side, persisted as `cpuset_cpus`.
+- **IPv6 port forwarding**: `tcp6`/`udp6` accepted and validated in port forward fields.
+- **Stop All**: `POST /api/containers/stop-all` plus a Stop All button (`stop --all`).
+- Bind mount hints now document `:ro` and `:owner[=UID]` owner mapping.
+
 ## [v7.1.0-webui] - 2026-11-01
 
 ### Highlights & Engine Upgrade

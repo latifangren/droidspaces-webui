@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v7.0.0, v7.0.0-rc1)'
+        description: 'Release Tag (e.g. v7.6.0, v7.6.0-rc1)'
         required: true
-        default: 'v7.0.0'
+        default: 'v7.6.0'
       release_type:
         description: 'Release Stability'
         required: true
@@ -148,7 +148,7 @@ jobs:
           TAG="${{ steps.config.outputs.tag }}"
           MODULE_ZIP="droidspaces-unified-${TAG}.zip"
           VCODE=$(grep '^versionCode=' deploy/magisk/module.prop | cut -d= -f2)
-          [ -z "$VCODE" ] && VCODE=7200
+          [ -z "$VCODE" ] && VCODE=7600
 
           cat << EOF > update.json
           {
